@@ -298,6 +298,58 @@ async def test_local_ttl_expiry_with_injected_time() -> None:
 
 @requires_redis
 @pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["token_bucket", "leaky_bucket"])
+async def test_rollback_capacity_two_equivalence(
+    redis_backend: RedisBackend, algorithm: str
+) -> None:
+    """Clock rollback neither double-credits nor breaks Redis parity."""
+    await _run_sequence(
+        redis_backend,
+        algorithm=algorithm,
+        key=f"rollback:cap2:{algorithm}",
+        times=[1000.0, 900.0, 1000.0, 1005.0],
+        limit=2,
+        period=10,
+        burst_size=2,
+    )
+
+
+@requires_redis
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["token_bucket", "leaky_bucket"])
+async def test_rollback_denial_metadata_equivalence(
+    redis_backend: RedisBackend, algorithm: str
+) -> None:
+    """Rollback denial reset_at is anchored and retry_after includes the gap."""
+    await _run_sequence(
+        redis_backend,
+        algorithm=algorithm,
+        key=f"rollback:denied:{algorithm}",
+        times=[1000.0, 900.0],
+        limit=1,
+        period=10,
+        burst_size=1,
+    )
+
+
+@requires_redis
+@pytest.mark.asyncio
+async def test_sliding_window_rollback_expiry_equivalence(
+    redis_backend: RedisBackend,
+) -> None:
+    """Sliding window future entries survive rollback locally and in Redis."""
+    await _run_sequence(
+        redis_backend,
+        algorithm="sliding_window",
+        key="rollback:sliding",
+        times=[1000.0, 900.0, 911.0, 1010.0],
+        limit=1,
+        period=10,
+    )
+
+
+@requires_redis
+@pytest.mark.asyncio
 async def test_redis_ttl_expiry_wall_clock(redis_backend: RedisBackend) -> None:
     """Redis EXPIRE is wall-clock; after TTL elapses the key reinits even with old ``now``.
 

@@ -79,6 +79,8 @@ class LocalStateCore:
 
         allowed, new_state, metadata = algorithm.compute(state, config, now_mono)
         expires_at = now_mono + self._ttl_for(config)
+        if entry is not None and entry.expires_at > expires_at:
+            expires_at = entry.expires_at
         self.state[key] = _LocalEntry(state=new_state, expires_at=expires_at)
         return allowed, metadata
 

@@ -53,8 +53,13 @@ class LeakyBucketAlgorithm:
         capacity = config.burst_size if config.burst_size is not None else config.limit
         rate = config.tokens_per_second
 
+        # Initial state is an empty queue with the 0.0 anchor sentinel; a spent
+        # bucket can also be anchored at 0.0, so state shape distinguishes them.
+        is_initial = last_leak == 0.0 and queue_size == 0.0
+        effective_time = current_time if is_initial else max(last_leak, current_time)
+
         # Calculate elapsed time and drain the queue
-        elapsed = max(0.0, current_time - last_leak)
+        elapsed = max(0.0, effective_time - last_leak)
         drained = elapsed * rate
         queue_after_leak = max(0.0, queue_size - drained)
 
@@ -71,13 +76,15 @@ class LeakyBucketAlgorithm:
 
             # Calculate retry_after (guard against rate <= 0)
             if rate > 0:
-                retry_after = math.ceil(((queue_after_leak + 1.0) - capacity) / rate)
+                rollback_gap = max(0.0, effective_time - current_time)
+                wait = ((queue_after_leak + 1.0) - capacity) / rate
+                retry_after = math.ceil(rollback_gap + wait)
                 retry_after = max(1, retry_after)  # Ensure at least 1 second
             else:
                 retry_after = 1
 
         remaining = max(0, int(math.floor(capacity - new_queue_size)))
-        reset_at = current_time if rate <= 0 else current_time + (new_queue_size / rate)
+        reset_at = effective_time if rate <= 0 else effective_time + (new_queue_size / rate)
         request_count = max(0, int(math.floor(new_queue_size)))
 
         metadata: dict[str, Any] = {
@@ -88,10 +95,10 @@ class LeakyBucketAlgorithm:
         if not allowed and retry_after is not None:
             metadata["retry_after"] = retry_after
 
-        # Create new state (pure function - don't mutate input)
+        # Record the effective anchor so accepted calls cannot double credit.
         new_state: dict[str, Any] = {
             "queue_size": new_queue_size,
-            "last_leak": current_time,
+            "last_leak": effective_time,
         }
 
         return allowed, new_state, metadata

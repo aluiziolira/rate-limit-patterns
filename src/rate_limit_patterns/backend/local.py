@@ -55,12 +55,12 @@ class LocalBackend:
             RateLimitResult indicating if the request is allowed and state.
         """
         algorithm = self._core.algorithm_for(config)
-        now_mono, now_wall = self._core.now(now)
         self._update_cleanup_interval(config.cleanup_interval)
         if config.cleanup_interval > 0:
             await self._start_cleanup_task()
 
         async with self._lock_for_key(key):
+            now_mono, now_wall = self._core.now(now)
             allowed, metadata = self._core.apply(algorithm, key, config, now_mono)
 
         return self._core.build_result(config, allowed, metadata, now_mono, now_wall)
@@ -149,6 +149,6 @@ class LocalBackend:
         Returns:
             Dictionary containing metrics for the key.
         """
-        now_mono, _ = self._core.now(None)
         async with self._lock_for_key(key):
+            now_mono, _ = self._core.now(None)
             return self._core.metrics_snapshot(key, now_mono)

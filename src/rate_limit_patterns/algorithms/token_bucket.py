@@ -50,12 +50,17 @@ class TokenBucketAlgorithm:
         last_refill = state["last_refill"]
         current_tokens = state["tokens"]
 
-        # Calculate elapsed time and refill tokens
-        elapsed = max(0.0, current_time - last_refill)
-        refill_amount = elapsed * config.tokens_per_second
-
         # Calculate capacity cap
         burst = config.burst_size if config.burst_size is not None else config.limit
+
+        # Initial state is a full bucket with the 0.0 anchor sentinel; a spent
+        # bucket can also be anchored at 0.0, so state shape distinguishes them.
+        is_initial = last_refill == 0.0 and current_tokens == float(burst)
+        effective_time = current_time if is_initial else max(last_refill, current_time)
+
+        # Calculate elapsed time and refill tokens
+        elapsed = max(0.0, effective_time - last_refill)
+        refill_amount = elapsed * config.tokens_per_second
 
         # Calculate new token balance with cap
         new_tokens = min(float(burst), current_tokens + refill_amount)
@@ -63,7 +68,7 @@ class TokenBucketAlgorithm:
         # Create new state (pure function - don't mutate input)
         new_state: dict[str, Any] = {
             "tokens": new_tokens,
-            "last_refill": current_time,
+            "last_refill": effective_time,
         }
 
         # Check if we can consume a token
@@ -77,11 +82,12 @@ class TokenBucketAlgorithm:
             # Deny request - calculate retry_after based on fractional tokens needed
             tokens_after = new_tokens
             tokens_needed = 1.0 - tokens_after
-            retry_after = math.ceil(tokens_needed / config.tokens_per_second)
+            rollback_gap = max(0.0, effective_time - current_time)
+            retry_after = math.ceil(rollback_gap + tokens_needed / config.tokens_per_second)
             allowed = False
 
         remaining = max(0, int(math.floor(tokens_after)))
-        reset_at = current_time + (burst - tokens_after) / config.tokens_per_second
+        reset_at = effective_time + (burst - tokens_after) / config.tokens_per_second
         request_count = max(0, int(math.floor(burst - tokens_after)))
 
         meta: dict[str, Any] = {

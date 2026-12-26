@@ -21,11 +21,8 @@ end
 local state = redis.call('HMGET', key, 'queue_size', 'last_leak')
 local queue_size = tonumber(state[1]) or 0
 local last_leak = tonumber(state[2]) or now
-
-local elapsed = now - last_leak
-if elapsed < 0 then
-    elapsed = 0
-end
+local effective_time = math.max(last_leak, now)
+local elapsed = effective_time - last_leak
 
 local drained = elapsed * leak_rate
 local queue_after_leak = queue_size - drained
@@ -42,7 +39,8 @@ if queue_after_leak + 1 <= capacity then
     new_queue_size = queue_after_leak + 1
 else
     if leak_rate > 0 then
-        retry_after = math.ceil(((queue_after_leak + 1) - capacity) / leak_rate)
+        local rollback_gap = effective_time - now
+        retry_after = math.ceil(rollback_gap + ((queue_after_leak + 1) - capacity) / leak_rate)
         if retry_after < 1 then
             retry_after = 1
         end
@@ -56,7 +54,7 @@ if remaining < 0 then
     remaining = 0
 end
 
-redis.call('HMSET', key, 'queue_size', new_queue_size, 'last_leak', now)
+redis.call('HMSET', key, 'queue_size', new_queue_size, 'last_leak', effective_time)
 
 local ttl = 1
 if leak_rate > 0 then
@@ -67,9 +65,9 @@ if leak_rate > 0 then
 end
 redis.call('EXPIRE', key, ttl)
 
-local reset_at = now
+local reset_at = effective_time
 if leak_rate > 0 then
-    reset_at = now + (new_queue_size / leak_rate)
+    reset_at = effective_time + (new_queue_size / leak_rate)
 end
 
 local request_count = math.floor(new_queue_size)
