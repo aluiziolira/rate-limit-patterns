@@ -79,10 +79,10 @@ class SyncLocalBackend:
     ) -> RateLimitResult:
         """Check and increment the rate limit counter for a key."""
         algorithm = self._core.algorithm_for(config)
-        now_mono, now_wall = self._core.now(now)
         self._update_cleanup_interval(config.cleanup_interval)
 
         with self._lock_for_key(key):
+            now_mono, now_wall = self._core.now(now)
             allowed, metadata = self._core.apply(algorithm, key, config, now_mono)
 
         return self._core.build_result(config, allowed, metadata, now_mono, now_wall)
@@ -94,8 +94,8 @@ class SyncLocalBackend:
 
     def get_metrics(self, key: str) -> dict[str, Any]:
         """Get metrics for a specific key."""
-        now_mono, _ = self._core.now(None)
         with self._lock_for_key(key):
+            now_mono, _ = self._core.now(None)
             return self._core.metrics_snapshot(key, now_mono)
 
     def _lock_for_key(self, key: str) -> threading.Lock:

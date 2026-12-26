@@ -12,12 +12,14 @@ local period_seconds = tonumber(ARGV[2])
 local supplied_time = tonumber(ARGV[3])
 
 local now_ms = 0
+local use_redis_time = false
 
 if supplied_time and supplied_time >= 0 then
     now_ms = supplied_time * 1000
 else
     local time_data = redis.call('TIME')
     now_ms = (tonumber(time_data[1]) * 1000) + math.floor(tonumber(time_data[2]) / 1000)
+    use_redis_time = true
 end
 
 local window_ms = period_seconds * 1000
@@ -45,6 +47,16 @@ end
 local ttl = math.ceil(period_seconds)
 if ttl < 1 then
     ttl = 1
+end
+if use_redis_time then
+    local newest = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
+    if newest[2] ~= nil then
+        local newest_ms = tonumber(newest[2])
+        local required_ttl = math.ceil((newest_ms + window_ms - now_ms) / 1000)
+        if required_ttl > ttl then
+            ttl = required_ttl
+        end
+    end
 end
 redis.call('EXPIRE', key, ttl)
 redis.call('EXPIRE', seq_key, ttl)
