@@ -189,7 +189,10 @@ to control behavior when the backend is unavailable:
 - `fail_closed`: return 503 (middleware) or raise HTTPException (FastAPI).
 - `fail_open`: allow the request without rate-limit headers.
 
-The policy is triggered on `RateLimitBackendUnavailableError`.
+The policy is triggered only on `RateLimitBackendUnavailableError`, reserved
+for genuine Redis connection/timeout failures. Authentication, authorization,
+Lua script, and Redis response errors (`WRONGTYPE`, `CROSSSLOT`, generic
+`RedisError`) map to backend configuration errors and never trigger `fail_open`.
 
 ## Observability Hook
 
@@ -204,6 +207,8 @@ is synchronous and is called after the backend responds. Control failures with
 ## Error Model
 
 - `RateLimitExceeded`: raised by the `rate_limit` decorator when denied
-- `RateLimitBackendUnavailableError`: backend connectivity or timeout errors
-- `RateLimitBackendConfigurationError`: invalid algorithm or script initialization problems
+- `RateLimitBackendUnavailableError`: genuine Redis connection or timeout failures only
+- `RateLimitBackendConfigurationError`: invalid configuration or Redis authentication, Lua script, and response errors (`WRONGTYPE`, `CROSSSLOT`, generic `RedisError`)
 - `ValueError`: invalid `RateLimitConfig` values
+
+Backend errors preserve the Redis exception as `__cause__` without exposing its details in the message.

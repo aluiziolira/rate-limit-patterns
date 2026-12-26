@@ -7,10 +7,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from redis.exceptions import (
-    ConnectionError as RedisConnectionError,
+    AuthenticationError,
+    AuthorizationError,
+    ClusterCrossSlotError,
+    NoScriptError,
+    RedisError,
+    ResponseError,
 )
 from redis.exceptions import (
-    NoScriptError,
+    ConnectionError as RedisConnectionError,
 )
 from redis.exceptions import (
     TimeoutError as RedisTimeoutError,
@@ -22,6 +27,17 @@ from rate_limit_patterns.exceptions import (
     RateLimitBackendUnavailableError,
 )
 from rate_limit_patterns.models import RateLimitConfig
+
+CLASSIFICATION_CASES = [
+    (ResponseError("WRONGTYPE secret"), RateLimitBackendConfigurationError),
+    (ResponseError("invalid Lua secret"), RateLimitBackendConfigurationError),
+    (ClusterCrossSlotError(), RateLimitBackendConfigurationError),
+    (RedisError("generic secret"), RateLimitBackendConfigurationError),
+    (AuthenticationError("auth secret"), RateLimitBackendConfigurationError),
+    (AuthorizationError("authz secret"), RateLimitBackendConfigurationError),
+    (RedisConnectionError("down secret"), RateLimitBackendUnavailableError),
+    (RedisTimeoutError("timeout secret"), RateLimitBackendUnavailableError),
+]
 
 
 class TestRedisBackendUnit:
@@ -187,9 +203,7 @@ class TestRedisBackendUnit:
         self, mock_redis: MagicMock
     ) -> None:
         """URL-created clients are closed if script loading fails mid-initialize."""
-        from redis.exceptions import RedisError
-
-        mock_redis.script_load = AsyncMock(side_effect=RedisError("load failed"))
+        mock_redis.script_load = AsyncMock(side_effect=RedisConnectionError("load failed"))
         mock_redis.aclose = AsyncMock()
 
         with patch(
@@ -210,9 +224,7 @@ class TestRedisBackendUnit:
     async def test_initialize_closes_partial_owned_client_and_allows_retry(
         self, mock_redis: MagicMock, fail_at: int, lazy: bool
     ) -> None:
-        from redis.exceptions import RedisError
-
-        outcomes = [f"sha-{i}" for i in range(fail_at)] + [RedisError("load failed")]
+        outcomes = [f"sha-{i}" for i in range(fail_at)] + [RedisConnectionError("load failed")]
         mock_redis.script_load = AsyncMock(side_effect=outcomes)
         mock_redis.aclose = AsyncMock()
         with patch("rate_limit_patterns.backend.redis.Redis", return_value=mock_redis):
@@ -235,15 +247,13 @@ class TestRedisBackendUnit:
 
     @pytest.mark.asyncio
     async def test_waiting_initializer_uses_replacement_client(self) -> None:
-        from redis.exceptions import RedisError
-
         loading = asyncio.Event()
         fail = asyncio.Event()
 
         async def fail_load(script: str) -> str:
             loading.set()
             await fail.wait()
-            raise RedisError("load failed")
+            raise RedisConnectionError("load failed")
 
         first = MagicMock(script_load=AsyncMock(side_effect=fail_load), aclose=AsyncMock())
         replacement = MagicMock(script_load=AsyncMock(return_value="sha"), aclose=AsyncMock())
@@ -267,16 +277,14 @@ class TestRedisBackendUnit:
     async def test_cleanup_failure_preserves_initialization_error(
         self, mock_redis: MagicMock
     ) -> None:
-        from redis.exceptions import RedisError
-
-        mock_redis.script_load = AsyncMock(side_effect=RedisError("load failed"))
+        mock_redis.script_load = AsyncMock(side_effect=RedisConnectionError("load failed"))
         mock_redis.aclose = AsyncMock(side_effect=RuntimeError("close failed"))
         replacement = MagicMock(script_load=AsyncMock(return_value="sha"), aclose=AsyncMock())
         with patch(
             "rate_limit_patterns.backend.redis.Redis", side_effect=[mock_redis, replacement]
         ):
             backend = RedisBackend(url="redis://localhost")
-            with pytest.raises(RateLimitBackendUnavailableError, match="Failed to load") as caught:
+            with pytest.raises(RateLimitBackendUnavailableError) as caught:
                 await backend.initialize()
             assert any("close failed" in note for note in caught.value.__notes__)
             assert backend._redis is None
@@ -291,9 +299,7 @@ class TestRedisBackendUnit:
         self, mock_redis: MagicMock
     ) -> None:
         """Injected clients are not closed when script loading fails."""
-        from redis.exceptions import RedisError
-
-        mock_redis.script_load = AsyncMock(side_effect=RedisError("load failed"))
+        mock_redis.script_load = AsyncMock(side_effect=RedisConnectionError("load failed"))
         mock_redis.aclose = AsyncMock()
 
         backend = RedisBackend(client=mock_redis)
@@ -505,3 +511,46 @@ class TestRedisBackendUnit:
             assert metrics["storage_type"] == "zset"
             assert metrics["count"] == 2
             assert metrics["window_start"] == 1700000000.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("error", "expected"), CLASSIFICATION_CASES)
+    async def test_classifies_errors(
+        self,
+        mock_redis: MagicMock,
+        config: RateLimitConfig,
+        error: Exception,
+        expected: type[Exception],
+    ) -> None:
+        """Only genuine connection/timeout failures are backend-unavailable."""
+        for name in ("evalsha", "delete", "type", "script_load"):
+            getattr(mock_redis, name).side_effect = error
+        backend = RedisBackend(client=mock_redis)
+        backend._script_shas = {"token_bucket": "sha"}
+
+        operations = (
+            lambda: backend.check_and_increment("user:123", config),
+            lambda: backend.reset("user:123"),
+            lambda: backend.get_metrics("user:123"),
+            backend.initialize,
+        )
+        for operation in operations:
+            with pytest.raises(expected) as caught:
+                await operation()
+            assert caught.value.__cause__ is error
+            assert "secret" not in str(caught.value)
+
+        mock_redis.evalsha = AsyncMock(side_effect=NoScriptError("missing"))
+        mock_redis.script_load = AsyncMock(side_effect=error)
+        backend._script_shas = {"token_bucket": "stale_sha"}
+        with pytest.raises(expected) as caught:
+            await backend.check_and_increment("user:123", config)
+        assert caught.value.__cause__ is error
+        assert mock_redis.evalsha.call_count == 1
+
+        mock_redis.evalsha = AsyncMock(side_effect=[NoScriptError("missing"), error])
+        mock_redis.script_load = AsyncMock(return_value="new_sha")
+        backend._script_shas = {"token_bucket": "stale_sha"}
+        with pytest.raises(expected) as caught:
+            await backend.check_and_increment("user:123", config)
+        assert caught.value.__cause__ is error
+        assert mock_redis.evalsha.call_count == 2

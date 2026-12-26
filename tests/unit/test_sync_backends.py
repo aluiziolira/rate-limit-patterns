@@ -7,8 +7,17 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import NoScriptError, RedisError
+from redis.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    ClusterCrossSlotError,
+    NoScriptError,
+    RedisError,
+    ResponseError,
+)
+from redis.exceptions import (
+    ConnectionError as RedisConnectionError,
+)
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from rate_limit_patterns.backend.sync import SyncLocalBackend, SyncRedisBackend, _LocalEntry
@@ -18,6 +27,17 @@ from rate_limit_patterns.exceptions import (
 )
 from rate_limit_patterns.limiter import SyncRateLimiter
 from rate_limit_patterns.models import RateLimitConfig
+
+CLASSIFICATION_CASES = [
+    (ResponseError("WRONGTYPE secret"), RateLimitBackendConfigurationError),
+    (ResponseError("invalid Lua secret"), RateLimitBackendConfigurationError),
+    (ClusterCrossSlotError(), RateLimitBackendConfigurationError),
+    (RedisError("generic secret"), RateLimitBackendConfigurationError),
+    (AuthenticationError("auth secret"), RateLimitBackendConfigurationError),
+    (AuthorizationError("authz secret"), RateLimitBackendConfigurationError),
+    (RedisConnectionError("down secret"), RateLimitBackendUnavailableError),
+    (RedisTimeoutError("timeout secret"), RateLimitBackendUnavailableError),
+]
 
 
 def test_sync_failed_entry_preserves_error_when_cleanup_fails() -> None:
@@ -279,7 +299,7 @@ def test_sync_rate_limiter_closes_on_failed_enter() -> None:
 def test_sync_redis_context_manager_closes_client_on_script_load_failure() -> None:
     """Injected sync Redis clients are closed when script load fails in __enter__."""
     mock_redis = MagicMock()
-    mock_redis.script_load.side_effect = RedisError("script load failed")
+    mock_redis.script_load.side_effect = RedisConnectionError("script load failed")
 
     backend = SyncRedisBackend(client=mock_redis)
     config = RateLimitConfig(
@@ -355,7 +375,7 @@ def test_sync_redis_initialize_loads_scripts() -> None:
 def test_sync_redis_initialize_raises_on_error() -> None:
     """initialize translates RedisError into backend error."""
     mock_redis = MagicMock()
-    mock_redis.script_load.side_effect = RedisError("boom")
+    mock_redis.script_load.side_effect = RedisConnectionError("boom")
 
     backend = SyncRedisBackend(client=mock_redis)
 
@@ -366,7 +386,9 @@ def test_sync_redis_initialize_raises_on_error() -> None:
 @pytest.mark.parametrize("fail_at", [1, 2])
 def test_sync_redis_initialize_completes_partial_cache_on_retry(fail_at: int) -> None:
     client = MagicMock()
-    client.script_load.side_effect = [f"sha-{i}" for i in range(fail_at)] + [RedisError("load")]
+    client.script_load.side_effect = [f"sha-{i}" for i in range(fail_at)] + [
+        RedisConnectionError("load")
+    ]
     backend = SyncRedisBackend(client=client)
 
     with pytest.raises(RateLimitBackendUnavailableError):
@@ -378,23 +400,6 @@ def test_sync_redis_initialize_completes_partial_cache_on_retry(fail_at: int) ->
 
     assert client.script_load.call_count == 3 - fail_at
     assert set(backend._script_shas) == {"token_bucket", "sliding_window", "leaky_bucket"}
-
-
-@pytest.mark.parametrize("error_type", [RedisConnectionError, RedisTimeoutError, RedisError])
-def test_sync_noscript_reload_failure_is_normalized(error_type: type[RedisError]) -> None:
-    client = MagicMock()
-    client.evalsha.side_effect = NoScriptError("missing")
-    failure = error_type("reload failed")
-    client.script_load.side_effect = failure
-    backend = SyncRedisBackend(client=client)
-    backend._script_shas = {"token_bucket": "sha"}
-    config = RateLimitConfig(algorithm="token_bucket", limit=1, period=1)
-
-    with pytest.raises(RateLimitBackendUnavailableError) as caught:
-        backend.check_and_increment("key", config)
-
-    assert caught.value.__cause__ is failure
-    client.evalsha.assert_called_once()
 
 
 def test_sync_redis_check_unsupported_algorithm_raises() -> None:
@@ -549,7 +554,7 @@ def test_sync_redis_evalsha_translates_timeout_errors() -> None:
 def test_sync_redis_reload_scripts_error() -> None:
     """Reloading scripts propagates Redis errors."""
     mock_redis = MagicMock()
-    mock_redis.script_load.side_effect = RedisError("boom")
+    mock_redis.script_load.side_effect = RedisConnectionError("boom")
 
     backend = SyncRedisBackend(client=mock_redis)
 
@@ -560,7 +565,7 @@ def test_sync_redis_reload_scripts_error() -> None:
 def test_sync_redis_reset_raises_on_error() -> None:
     """reset translates delete errors."""
     mock_redis = MagicMock()
-    mock_redis.delete.side_effect = RedisError("boom")
+    mock_redis.delete.side_effect = RedisConnectionError("boom")
 
     backend = SyncRedisBackend(client=mock_redis)
 
@@ -633,17 +638,17 @@ def test_sync_redis_get_metrics_errors(method: str, exception_source: str) -> No
     """get_metrics translates Redis errors for each branch."""
     mock_redis = MagicMock()
     if exception_source == "type":
-        mock_redis.type.side_effect = RedisError("boom")
+        mock_redis.type.side_effect = RedisConnectionError("boom")
     elif exception_source == "hash":
         mock_redis.type.return_value = b"hash"
-        mock_redis.hmget.side_effect = RedisError("boom")
+        mock_redis.hmget.side_effect = RedisConnectionError("boom")
     elif exception_source == "zset":
         mock_redis.type.return_value = b"zset"
-        mock_redis.zcard.side_effect = RedisError("boom")
+        mock_redis.zcard.side_effect = RedisConnectionError("boom")
     else:
         mock_redis.type.return_value = b"zset"
         mock_redis.zcard.return_value = 1
-        mock_redis.zrange.side_effect = RedisError("boom")
+        mock_redis.zrange.side_effect = RedisConnectionError("boom")
 
     backend = SyncRedisBackend(client=mock_redis)
 
@@ -673,3 +678,44 @@ def test_sync_redis_prefix_and_close() -> None:
     assert backend.key_prefix == "rl:"
     mock_redis.delete.assert_called_with("rl:user:1")
     mock_redis.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("error", "expected"), CLASSIFICATION_CASES)
+def test_sync_redis_classifies_errors(error: Exception, expected: type[Exception]) -> None:
+    """Only genuine connection/timeout failures are backend-unavailable."""
+    client = MagicMock()
+    for name in ("evalsha", "delete", "type", "script_load"):
+        getattr(client, name).side_effect = error
+    backend = SyncRedisBackend(client=client)
+    backend._script_shas = {"token_bucket": "sha"}
+    config = RateLimitConfig(algorithm="token_bucket", limit=1, period=1, burst_size=1)
+
+    operations = (
+        lambda: backend.check_and_increment("user:1", config),
+        lambda: backend.reset("user:1"),
+        lambda: backend.get_metrics("user:1"),
+        backend.initialize,
+    )
+    for operation in operations:
+        with pytest.raises(expected) as caught:
+            operation()
+        assert caught.value.__cause__ is error
+        assert "secret" not in str(caught.value)
+
+    client.evalsha.reset_mock()
+    client.evalsha.side_effect = NoScriptError("missing")
+    backend._script_shas = {"token_bucket": "stale_sha"}
+    with pytest.raises(expected) as caught:
+        backend.check_and_increment("user:1", config)
+    assert caught.value.__cause__ is error
+    assert client.evalsha.call_count == 1
+
+    client.evalsha.reset_mock()
+    client.evalsha.side_effect = [NoScriptError("missing"), error]
+    client.script_load.side_effect = None
+    client.script_load.return_value = "new_sha"
+    backend._script_shas = {"token_bucket": "stale_sha"}
+    with pytest.raises(expected) as caught:
+        backend.check_and_increment("user:1", config)
+    assert caught.value.__cause__ is error
+    assert client.evalsha.call_count == 2

@@ -13,13 +13,11 @@ from rate_limit_patterns.backend._redis_shared import (
     iter_missing_scripts,
     load_lua_script,
     parse_script_result,
+    raise_redis_backend_error,
     zset_metrics,
 )
 from rate_limit_patterns.backend.keying import has_hash_tag
-from rate_limit_patterns.exceptions import (
-    RateLimitBackendConfigurationError,
-    RateLimitBackendUnavailableError,
-)
+from rate_limit_patterns.exceptions import RateLimitBackendConfigurationError
 from rate_limit_patterns.models import RateLimitConfig, RateLimitResult
 
 if TYPE_CHECKING:
@@ -140,9 +138,7 @@ class RedisBackend:
                     try:
                         sha = await redis_client.script_load(script_content)
                     except RedisError as exc:
-                        raise RateLimitBackendUnavailableError(
-                            "Failed to load Redis Lua scripts."
-                        ) from exc
+                        raise_redis_backend_error(exc)
                     self._script_shas[script_name] = sha
             except BaseException as init_error:
                 # A partially loaded script cache belongs to this client. Drop
@@ -203,16 +199,7 @@ class RedisBackend:
         args: list[Any],
         config: RateLimitConfig,
     ) -> list[Any]:
-        from redis.exceptions import (
-            ConnectionError as RedisConnectionError,
-        )
-        from redis.exceptions import (
-            NoScriptError,
-            RedisError,
-        )
-        from redis.exceptions import (
-            TimeoutError as RedisTimeoutError,
-        )
+        from redis.exceptions import NoScriptError, RedisError
 
         try:
             return cast(list[Any], await redis_client.evalsha(sha, len(keys), *keys, *args))
@@ -225,10 +212,10 @@ class RedisBackend:
                 ) from exc
             try:
                 return cast(list[Any], await redis_client.evalsha(new_sha, len(keys), *keys, *args))
-            except (RedisConnectionError, RedisTimeoutError, RedisError) as retry_exc:
-                raise RateLimitBackendUnavailableError("Redis backend unavailable.") from retry_exc
-        except (RedisConnectionError, RedisTimeoutError, RedisError) as exc:
-            raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+            except RedisError as retry_exc:
+                raise_redis_backend_error(retry_exc)
+        except RedisError as exc:
+            raise_redis_backend_error(exc)
 
     async def _reload_scripts(self, redis_client: RedisProtocol) -> None:
         from redis.exceptions import RedisError
@@ -238,9 +225,7 @@ class RedisBackend:
             try:
                 sha = await redis_client.script_load(script_content)
             except RedisError as exc:
-                raise RateLimitBackendUnavailableError(
-                    "Failed to reload Redis Lua scripts."
-                ) from exc
+                raise_redis_backend_error(exc)
             self._script_shas[script_name] = sha
 
     async def reset(self, key: str) -> None:
@@ -258,7 +243,7 @@ class RedisBackend:
         try:
             await redis_client.delete(full_key)
         except RedisError as exc:
-            raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+            raise_redis_backend_error(exc)
 
     async def get_metrics(self, key: str) -> dict[str, Any]:
         """Get metrics for a specific key.
@@ -296,7 +281,7 @@ class RedisBackend:
                     oldest = await redis_client.zrange(full_key, 0, 0, withscores=True)
                 return zset_metrics(full_key, count, oldest)
         except RedisError as exc:
-            raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+            raise_redis_backend_error(exc)
 
         return {"key": full_key, "storage_type": key_type}
 

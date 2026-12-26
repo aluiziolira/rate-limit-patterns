@@ -9,15 +9,32 @@ from __future__ import annotations
 import importlib.resources
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
-from rate_limit_patterns.exceptions import RateLimitBackendConfigurationError
+from rate_limit_patterns.exceptions import (
+    RateLimitBackendConfigurationError,
+    RateLimitBackendUnavailableError,
+)
 from rate_limit_patterns.models import RateLimitConfig, RateLimitResult
+
+if TYPE_CHECKING:
+    from redis.exceptions import RedisError
 
 LUA_SCRIPTS = ("token_bucket", "sliding_window", "leaky_bucket")
 REDIS_TIME_SENTINEL = -1
 
 HASH_METRIC_FIELDS = ("tokens", "last_refill", "queue_size", "last_leak")
+
+
+def raise_redis_backend_error(exc: RedisError) -> NoReturn:
+    """Translate Redis errors so only genuine connection/timeout failures are outages."""
+    from redis import exceptions
+
+    if isinstance(exc, (exceptions.AuthenticationError, exceptions.AuthorizationError)):
+        raise RateLimitBackendConfigurationError("Redis authentication failed.") from exc
+    if isinstance(exc, (exceptions.ConnectionError, exceptions.TimeoutError)):
+        raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+    raise RateLimitBackendConfigurationError("Redis configuration or response error.") from exc
 
 
 def load_lua_script(script_name: str) -> str:

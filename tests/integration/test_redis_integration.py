@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from collections.abc import AsyncGenerator
 
 import pytest
 import pytest_asyncio
+from redis import Redis
+from redis.exceptions import ResponseError
 
 from rate_limit_patterns.backend.redis import RedisBackend
+from rate_limit_patterns.backend.sync import SyncRedisBackend
+from rate_limit_patterns.exceptions import RateLimitBackendConfigurationError
+from rate_limit_patterns.middleware.asgi import RateLimitMiddleware
 from rate_limit_patterns.models import RateLimitConfig
 
 pytestmark = pytest.mark.skipif(not os.getenv("REDIS_URL"), reason="REDIS_URL not set")
@@ -210,3 +216,48 @@ async def test_token_bucket_refill_over_time(backend: RedisBackend) -> None:
 
     result = await backend.check_and_increment(key, config)
     assert result.allowed is True
+
+
+@pytest.mark.asyncio
+async def test_wrong_type_propagates_through_asgi_fail_open(
+    backend: RedisBackend, config: RateLimitConfig
+) -> None:
+    """Real Redis WRONGTYPE is a configuration error even under fail_open."""
+    key = f"wrong_type_{uuid.uuid4().hex}"
+    full_key = f"{backend.key_prefix}{key}"
+    await backend._redis.set(full_key, "not-a-hash")
+
+    async def fail_if_called(*_args):
+        pytest.fail("fail_open must not handle Redis response errors")
+
+    middleware = RateLimitMiddleware(
+        fail_if_called,
+        backend=backend,
+        config=config,
+        key_extractor=lambda _request: key,
+        failure_mode="fail_open",
+    )
+    try:
+        with pytest.raises(RateLimitBackendConfigurationError) as caught:
+            await middleware({"type": "http", "headers": []}, fail_if_called, fail_if_called)
+        assert isinstance(caught.value.__cause__, ResponseError)
+    finally:
+        await backend._redis.delete(full_key)
+
+
+def test_sync_wrong_type_key_is_configuration_error(
+    redis_url: str, config: RateLimitConfig
+) -> None:
+    """Sync backend also classifies real Redis WRONGTYPE as configuration."""
+    client = Redis.from_url(redis_url)
+    backend = SyncRedisBackend(client=client, key_prefix="test:")
+    key = f"sync_wrong_{uuid.uuid4().hex}"
+    full_key = f"{backend.key_prefix}{key}"
+    try:
+        client.set(full_key, "not-a-hash")
+        with pytest.raises(RateLimitBackendConfigurationError) as caught:
+            backend.check_and_increment(key, config)
+        assert isinstance(caught.value.__cause__, ResponseError)
+    finally:
+        client.delete(full_key)
+        backend.close()

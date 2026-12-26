@@ -19,12 +19,10 @@ from rate_limit_patterns.backend._redis_shared import (
     hash_metrics,
     iter_missing_scripts,
     parse_script_result,
+    raise_redis_backend_error,
     zset_metrics,
 )
-from rate_limit_patterns.exceptions import (
-    RateLimitBackendConfigurationError,
-    RateLimitBackendUnavailableError,
-)
+from rate_limit_patterns.exceptions import RateLimitBackendConfigurationError
 from rate_limit_patterns.models import RateLimitConfig, RateLimitResult
 
 logger = logging.getLogger(__name__)
@@ -167,9 +165,7 @@ class SyncRedisBackend:
                 try:
                     sha = self._redis.script_load(script_content)
                 except RedisError as exc:
-                    raise RateLimitBackendUnavailableError(
-                        "Failed to load Redis Lua scripts."
-                    ) from exc
+                    raise_redis_backend_error(exc)
                 self._script_shas[script_name] = sha
 
     def check_and_increment(
@@ -203,16 +199,7 @@ class SyncRedisBackend:
         args: list[Any],
         config: RateLimitConfig,
     ) -> list[Any]:
-        from redis.exceptions import (
-            ConnectionError as RedisConnectionError,
-        )
-        from redis.exceptions import (
-            NoScriptError,
-            RedisError,
-        )
-        from redis.exceptions import (
-            TimeoutError as RedisTimeoutError,
-        )
+        from redis.exceptions import NoScriptError, RedisError
 
         try:
             return cast(list[Any], self._redis.evalsha(sha, len(keys), *keys, *args))
@@ -225,10 +212,10 @@ class SyncRedisBackend:
                 ) from exc
             try:
                 return cast(list[Any], self._redis.evalsha(new_sha, len(keys), *keys, *args))
-            except (RedisConnectionError, RedisTimeoutError, RedisError) as retry_exc:
-                raise RateLimitBackendUnavailableError("Redis backend unavailable.") from retry_exc
-        except (RedisConnectionError, RedisTimeoutError, RedisError) as exc:
-            raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+            except RedisError as retry_exc:
+                raise_redis_backend_error(retry_exc)
+        except RedisError as exc:
+            raise_redis_backend_error(exc)
 
     def _reload_scripts(self) -> None:
         from redis.exceptions import RedisError
@@ -238,9 +225,7 @@ class SyncRedisBackend:
             try:
                 sha = self._redis.script_load(script_content)
             except RedisError as exc:
-                raise RateLimitBackendUnavailableError(
-                    "Failed to reload Redis Lua scripts."
-                ) from exc
+                raise_redis_backend_error(exc)
             self._script_shas[script_name] = sha
 
     def reset(self, key: str) -> None:
@@ -251,7 +236,7 @@ class SyncRedisBackend:
         try:
             self._redis.delete(full_key)
         except RedisError as exc:
-            raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+            raise_redis_backend_error(exc)
 
     def get_metrics(self, key: str) -> dict[str, Any]:
         """Get metrics for a specific key."""
@@ -277,7 +262,7 @@ class SyncRedisBackend:
                     oldest = self._redis.zrange(full_key, 0, 0, withscores=True)
                 return zset_metrics(full_key, count, oldest)
         except RedisError as exc:
-            raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
+            raise_redis_backend_error(exc)
 
         return {"key": full_key, "storage_type": key_type}
 

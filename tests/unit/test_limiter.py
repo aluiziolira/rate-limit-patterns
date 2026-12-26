@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from redis.exceptions import RedisError
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from rate_limit_patterns import RateLimitConfig, RateLimiter, RateLimitResult
 from rate_limit_patterns.backend.local import LocalBackend
@@ -198,7 +198,7 @@ class TestRateLimiter:
     ) -> None:
         """URL-created Redis clients are closed when script load fails in __aenter__."""
         mock_redis = MagicMock()
-        mock_redis.script_load = AsyncMock(side_effect=RedisError("script load failed"))
+        mock_redis.script_load = AsyncMock(side_effect=RedisConnectionError("script load failed"))
         mock_redis.aclose = AsyncMock()
 
         with patch(
