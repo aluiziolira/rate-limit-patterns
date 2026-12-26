@@ -10,12 +10,14 @@ local leak_rate = tonumber(ARGV[2])
 local supplied_time = tonumber(ARGV[3])
 
 local now = 0
+local use_redis_time = false
 
 if supplied_time and supplied_time >= 0 then
     now = supplied_time
 else
     local time_data = redis.call('TIME')
     now = tonumber(time_data[1]) + (tonumber(time_data[2]) / 1000000)
+    use_redis_time = true
 end
 
 local state = redis.call('HMGET', key, 'queue_size', 'last_leak')
@@ -61,6 +63,12 @@ if leak_rate > 0 then
     ttl = math.ceil(capacity / leak_rate)
     if ttl < 1 then
         ttl = 1
+    end
+end
+if use_redis_time then
+    local rollback_gap = effective_time - now
+    if rollback_gap > 0 then
+        ttl = ttl + math.ceil(rollback_gap)
     end
 end
 redis.call('EXPIRE', key, ttl)

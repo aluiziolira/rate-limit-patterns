@@ -74,13 +74,13 @@ class LocalStateCore:
         entry = self.state.get(key)
         if entry is None or entry.expires_at <= now_mono:
             state = algorithm.initial_state(config)
+            existing_deadline: float | None = None
         else:
             state = entry.state
+            existing_deadline = entry.expires_at
 
         allowed, new_state, metadata = algorithm.compute(state, config, now_mono)
-        expires_at = now_mono + self._ttl_for(config)
-        if entry is not None and entry.expires_at > expires_at:
-            expires_at = entry.expires_at
+        expires_at = self._expiry_for(config, new_state, now_mono, existing_deadline)
         self.state[key] = _LocalEntry(state=new_state, expires_at=expires_at)
         return allowed, metadata
 
@@ -126,6 +126,33 @@ class LocalStateCore:
         entry = self.state.get(key)
         if entry is not None and entry.expires_at <= now_mono:
             self.state.pop(key, None)
+
+    def _expiry_for(
+        self,
+        config: RateLimitConfig,
+        state: dict[str, Any],
+        now_mono: float,
+        existing_deadline: float | None,
+    ) -> float:
+        ttl = self._ttl_for(config)
+        expires_at = now_mono + ttl
+        anchor = self._latest_anchor(config, state)
+        if anchor is not None:
+            expires_at = max(expires_at, anchor + ttl)
+        if existing_deadline is not None:
+            expires_at = max(expires_at, existing_deadline)
+        return expires_at
+
+    @staticmethod
+    def _latest_anchor(config: RateLimitConfig, state: dict[str, Any]) -> float | None:
+        if config.algorithm == "sliding_window":
+            requests = state.get("requests")
+            if isinstance(requests, list) and requests:
+                return max(float(request) for request in requests)
+            return None
+        field = "last_refill" if config.algorithm == "token_bucket" else "last_leak"
+        anchor = state.get(field)
+        return None if anchor is None else float(anchor)
 
     @staticmethod
     def _ttl_for(config: RateLimitConfig) -> float:

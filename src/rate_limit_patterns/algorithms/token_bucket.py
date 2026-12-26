@@ -27,7 +27,7 @@ class TokenBucketAlgorithm:
         burst = config.burst_size if config.burst_size is not None else config.limit
         return {
             "tokens": float(burst),
-            "last_refill": 0.0,
+            "last_refill": None,
         }
 
     def compute(
@@ -53,13 +53,16 @@ class TokenBucketAlgorithm:
         # Calculate capacity cap
         burst = config.burst_size if config.burst_size is not None else config.limit
 
-        # Initial state is a full bucket with the 0.0 anchor sentinel; a spent
-        # bucket can also be anchored at 0.0, so state shape distinguishes them.
-        is_initial = last_refill == 0.0 and current_tokens == float(burst)
-        effective_time = current_time if is_initial else max(last_refill, current_time)
-
-        # Calculate elapsed time and refill tokens
-        elapsed = max(0.0, effective_time - last_refill)
+        # Initial state has no refill anchor yet; legacy 0.0 anchors are treated
+        # as anchored at epoch 0 so rollback cannot move them earlier.
+        is_initial = last_refill is None
+        if is_initial:
+            effective_time = current_time
+            elapsed = 0.0
+        else:
+            anchor = float(last_refill)
+            effective_time = max(anchor, current_time)
+            elapsed = max(0.0, effective_time - anchor)
         refill_amount = elapsed * config.tokens_per_second
 
         # Calculate new token balance with cap

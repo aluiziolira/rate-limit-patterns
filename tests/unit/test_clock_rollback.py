@@ -124,6 +124,45 @@ def test_direct_compute_distinguishes_spent_zero_anchor_from_initial(
     assert set(state) == expected_keys
 
 
+def test_token_bucket_initial_detection_independent_of_capacity() -> None:
+    algorithm = TokenBucketAlgorithm()
+    burst_two = _config("token_bucket", limit=2, period=10, burst_size=2)
+    burst_one = _config("token_bucket", limit=1, period=10, burst_size=1)
+    state = algorithm.initial_state(burst_two)
+    allowed: list[bool] = []
+    metadata: dict[str, object] = {}
+    for config, now in (
+        (burst_two, 0.0),
+        (burst_one, -100.0),
+        (burst_one, 0.0),
+    ):
+        is_allowed, state, metadata = algorithm.compute(state, config, now)
+        allowed.append(is_allowed)
+
+    assert allowed == [True, True, False]
+    assert metadata["retry_after"] == 10
+    assert metadata["reset_at"] == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["token_bucket", "leaky_bucket", "sliding_window"])
+async def test_policy_extension_preserves_entry_after_rollback(algorithm: str) -> None:
+    backend = LocalBackend()
+    burst = None if algorithm == "sliding_window" else 1
+    short_config = _config(algorithm, limit=1, period=10, burst_size=burst)
+    long_config = _config(algorithm, limit=1, period=100, burst_size=burst)
+
+    allowed = await backend.check_and_increment("key", short_config, now=1000.0)
+    denied = await backend.check_and_increment("key", long_config, now=900.0)
+    still_denied = await backend.check_and_increment("key", long_config, now=1010.0)
+
+    assert allowed.allowed is True
+    assert denied.allowed is False
+    assert denied.reset_at == pytest.approx(1100.0)
+    assert still_denied.allowed is False
+    assert still_denied.reset_at == pytest.approx(1100.0)
+
+
 @pytest.mark.asyncio
 async def test_async_local_reads_clock_inside_key_lock(
     monkeypatch: pytest.MonkeyPatch,
