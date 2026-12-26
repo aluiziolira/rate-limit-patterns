@@ -22,31 +22,35 @@ KEY_COUNTS: tuple[int, ...] = (1_000, 10_000, 100_000)
 async def _benchmark_algorithm(
     algorithm: AlgorithmType, runner: BenchmarkRunner
 ) -> list[MemoryResult]:
-    backend: LocalBackend | None = None
-    config: RateLimitConfig | None = None
+    results: list[MemoryResult] = []
 
-    def setup(_: int) -> None:
-        nonlocal backend, config
+    for key_count in KEY_COUNTS:
         backend = LocalBackend()
-        config = RateLimitConfig(
-            algorithm=algorithm,
-            limit=1000,
-            period=60,
-            burst_size=2000,
-        )
+        try:
+            config = RateLimitConfig(
+                algorithm=algorithm,
+                limit=1000,
+                period=60,
+                burst_size=2000,
+            )
 
-    async def populate(key_count: int) -> None:
-        assert backend is not None
-        assert config is not None
-        for i in range(key_count):
-            await backend.check_and_increment(f"key:{i}", config)
+            async def populate(
+                count: int, backend: LocalBackend = backend, config: RateLimitConfig = config
+            ) -> None:
+                for i in range(count):
+                    await backend.check_and_increment(f"key:{i}", config)
 
-    return await runner.run_memory_benchmark(
-        populate,
-        KEY_COUNTS,
-        algorithm=algorithm,
-        setup=setup,
-    )
+            results.extend(
+                await runner.run_memory_benchmark(
+                    populate,
+                    [key_count],
+                    algorithm=algorithm,
+                )
+            )
+        finally:
+            await backend.close()
+
+    return results
 
 
 def _validate_token_bucket(results: list[MemoryResult]) -> None:

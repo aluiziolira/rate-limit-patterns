@@ -8,16 +8,44 @@ import platform
 import statistics
 import time
 import tracemalloc
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Sequence, TypeVar
 
 import psutil
 
 LatencyCallable = Callable[[], Awaitable[None]]
 MemoryCallable = Callable[[int], Awaitable[None]]
 MemorySetup = Callable[[int], None]
+T = TypeVar("T")
+
+
+async def run_worker_pool(
+    items: Iterable[T],
+    worker: Callable[[T], Awaitable[None]],
+    *,
+    max_workers: int,
+) -> None:
+    """Process ``items`` with a bounded set of structured worker tasks."""
+    if max_workers <= 0:
+        raise ValueError("max_workers must be positive")
+
+    iterator = iter(items)
+
+    async def run_worker() -> None:
+        for item in iterator:
+            await worker(item)
+
+    workers = [asyncio.create_task(run_worker()) for _ in range(max_workers)]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for worker_task in workers:
+            worker_task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,32 +120,17 @@ class BenchmarkRunner:
             await func()
 
         durations_ns: list[int] = []
-        queue: asyncio.Queue[None] = asyncio.Queue()
-        for _ in range(iterations):
-            queue.put_nowait(None)
 
-        async def worker() -> None:
-            while True:
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                start_ns = time.perf_counter_ns()
-                try:
-                    await func()
-                finally:
-                    end_ns = time.perf_counter_ns()
-                    durations_ns.append(end_ns - start_ns)
-                    queue.task_done()
+        async def measure(_: int) -> None:
+            start_ns = time.perf_counter_ns()
+            await func()
+            end_ns = time.perf_counter_ns()
+            durations_ns.append(end_ns - start_ns)
 
         worker_count = min(concurrency, iterations)
-        workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
         start_total = time.perf_counter()
-        await queue.join()
+        await run_worker_pool(range(iterations), measure, max_workers=worker_count)
         total_seconds = time.perf_counter() - start_total
-        for worker_task in workers:
-            worker_task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
 
         durations_ms = [duration / 1_000_000 for duration in durations_ns]
         p50_ms, p95_ms, p99_ms = _percentiles(durations_ms)
