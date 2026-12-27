@@ -257,22 +257,23 @@ event.
 The following rules apply to Redis client failures translated by
 `RedisBackend` and `SyncRedisBackend`. Recognized configuration failures
 take precedence over the generic connection and response rules, including
-when the client wraps the original failure. Connection saturation is
-classified as configuration for failure-policy purposes, even when valid
-settings are exhausted under load; it is distinct from Redis OOM, loading,
-and other availability failures.
+when the client wraps the original failure. Connection saturation (the
+server `max number of clients reached` reply and local pool exhaustion,
+whether typed `MaxConnectionsError` or by pool message) is temporary
+availability: it raises `RateLimitBackendUnavailableError` and follows the
+configured failure policy.
 
 | Redis failure | Backend exception |
 | --- | --- |
 | Authentication failures (`AuthenticationError`, `AuthenticationWrongNumberOfArgsError`) and authorization failures (`AuthorizationError`, `NoPermissionError`) | `RateLimitBackendConfigurationError` |
-| Invalid Redis client data (`DataError`), cross-slot requests (`ClusterCrossSlotError` or a `CROSSSLOT` reply), incompatible key types (`WRONGTYPE`), and recognized Lua compilation or execution errors | `RateLimitBackendConfigurationError` |
-| Recognized client configuration failures, such as an invalid RESP protocol, a missing TLS CA or client certificate file, an invalid SSL requirements flag, or a TLS certificate verification, hostname verification, or client certificate rejection | `RateLimitBackendConfigurationError` |
-| The server reply `max number of clients reached` and recognized local connection pool exhaustion (`MaxConnectionsError` or `ConnectionError` with `Too many connections` or `No connection available.`) | `RateLimitBackendConfigurationError` (for failure-policy purposes) |
-| Remaining Redis `ConnectionError` and `TimeoutError` instances, including `BusyLoadingError` while Redis is loading | `RateLimitBackendUnavailableError` |
+| Invalid Redis client data (`DataError`), cross-slot requests (`ClusterCrossSlotError` or a `CROSSSLOT` reply), incompatible key types (`WRONGTYPE`), recognized Lua compilation or execution errors (unless the reply embeds a known outage code such as `READONLY`, `OOM`, or `MISCONF`, which remains unavailable), and deterministic command replies (`unknown command`, `wrong number of arguments`, `syntax error`) | `RateLimitBackendConfigurationError` |
+| Recognized client configuration failures, such as an invalid RESP protocol, a missing TLS CA or client certificate file, an invalid SSL requirements flag, a TLS certificate verification, hostname verification, or client certificate rejection, TLS protocol mismatches (`WRONG_VERSION_NUMBER`, `RECORD_LAYER_FAILURE`), or malformed certificate or key loading (`NO_CERTIFICATE_OR_CRL_FOUND`, `PEM_LIB`, `KEY_VALUES_MISMATCH`) | `RateLimitBackendConfigurationError` |
+| Remaining Redis `ConnectionError` and `TimeoutError` instances, including `BusyLoadingError` while Redis is loading, the server `max number of clients reached` reply, and local pool exhaustion (`MaxConnectionsError`, `Too many connections`, `No connection available.`) | `RateLimitBackendUnavailableError` |
 | `ReadOnlyError`, `ClusterError` (including `ClusterDownError` and `MasterDownError`), `TryAgainError`, `OutOfMemoryError`, `AskError` (including `MovedError`), and `BUSY`, `MISCONF`, or `NOREPLICAS` replies | `RateLimitBackendUnavailableError` |
 | A second `NoScriptError` from the same check's `EVALSHA` retry | `RateLimitBackendUnavailableError` |
 | `SlotNotCoveredError` | `RateLimitBackendUnavailableError` |
 | Other `RedisClusterException` instances without a direct explicit Redis `ConnectionError` or `TimeoutError` cause | `RateLimitBackendConfigurationError` |
+| The unchained Redis Cluster unreachable reply ending `one reachable node: None` | `RateLimitBackendUnavailableError` |
 | Remaining `RedisError` instances, including unrecognized `ResponseError` replies | `RateLimitBackendUnavailableError` |
 
 An uncovered Redis Cluster slot or exhaustion of cluster command retries
@@ -281,6 +282,8 @@ exceptions raise `RateLimitBackendConfigurationError`, unless the client
 explicitly chains a Redis connection or timeout error as its direct cause.
 In that case, the wrapped error determines the classification using the rules
 above; implicit exception context on a cluster exception is not inspected.
+The specific unchained redis-py 5.0.x reply ending `one reachable node: None`
+raises `RateLimitBackendUnavailableError`.
 
 On the first `NoScriptError` from `EVALSHA`, the backend reloads its Lua
 scripts and retries `EVALSHA` once. If the retry also returns `NOSCRIPT`, the

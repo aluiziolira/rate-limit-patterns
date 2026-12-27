@@ -53,7 +53,8 @@ cannot enforce its rate limit.
 
 Recognized Redis authentication, authorization, and configuration errors
 propagate in both modes. See the [API Error Model](API.md#error-model)
-for classification and the handling of connection capacity errors.
+for classification, including connection capacity saturation, which
+follows the configured failure mode.
 
 **Telemetry to capture**
 

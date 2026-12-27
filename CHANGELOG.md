@@ -9,19 +9,23 @@ authorization errors, incompatible key types (`WRONGTYPE`), cross-slot
 requests (`CROSSSLOT`), recognized Lua compilation or execution failures,
 and identifiable client configuration failures such as an invalid RESP protocol
 or TLS configuration, now raise `RateLimitBackendConfigurationError` in both
-Redis backends. Connection capacity saturation (`MaxConnectionsError`, the
-server reply `max number of clients reached`, and recognized local pool
-exhaustion) also raises `RateLimitBackendConfigurationError` for failure-policy
-purposes. Code that previously caught `RateLimitBackendUnavailableError` for
-these failures must also handle `RateLimitBackendConfigurationError`. Catch
+Redis backends. Deterministic command replies (`unknown command`, `wrong number of arguments`,
+`syntax error`), additional TLS protocol-mismatch and certificate-loading
+rejections, and recognized Lua compilation or execution failures also raise
+`RateLimitBackendConfigurationError`. Connection capacity saturation
+(`MaxConnectionsError`, the server reply `max number of clients reached`, and
+local pool exhaustion) follows the backend-unavailable failure policy. Code
+that previously caught only `RateLimitBackendUnavailableError` for recognized
+configuration failures must also handle `RateLimitBackendConfigurationError`. Catch
 `RateLimitBackendError` when both failures should follow the same handling
 path.
 
 `RedisClusterException` and shutdown failures from delegated Redis client
 `close()` calls are now translated to the public backend error types. Generic
 cluster exceptions raise `RateLimitBackendConfigurationError` unless they
-explicitly chain a Redis connection or timeout error; `SlotNotCoveredError`
-and cluster retry exhaustion raise `RateLimitBackendUnavailableError`. The
+explicitly chain a Redis connection or timeout error; `SlotNotCoveredError`,
+the unchained cluster-unreachable reply ending `one reachable node: None`, and
+cluster retry exhaustion raise `RateLimitBackendUnavailableError`. The
 async backend closes only owned clients and prefers `aclose()`. Shutdown
 errors propagate after translation.
 
