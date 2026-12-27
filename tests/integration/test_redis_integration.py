@@ -10,11 +10,14 @@ from collections.abc import AsyncGenerator
 import pytest
 import pytest_asyncio
 from redis import Redis
-from redis.exceptions import ResponseError
+from redis.exceptions import ReadOnlyError, ResponseError
 
 from rate_limit_patterns.backend.redis import RedisBackend
 from rate_limit_patterns.backend.sync import SyncRedisBackend
-from rate_limit_patterns.exceptions import RateLimitBackendConfigurationError
+from rate_limit_patterns.exceptions import (
+    RateLimitBackendConfigurationError,
+    RateLimitBackendUnavailableError,
+)
 from rate_limit_patterns.middleware.asgi import RateLimitMiddleware
 from rate_limit_patterns.models import RateLimitConfig
 
@@ -240,7 +243,14 @@ async def test_wrong_type_propagates_through_asgi_fail_open(
     try:
         with pytest.raises(RateLimitBackendConfigurationError) as caught:
             await middleware({"type": "http", "headers": []}, fail_if_called, fail_if_called)
-        assert isinstance(caught.value.__cause__, ResponseError)
+        cause = caught.value.__cause__
+        assert isinstance(cause, ResponseError)
+        assert "WRONGTYPE" in str(cause)
+        assert str(caught.value) == (
+            "Failed to execute Redis EVALSHA. Redis configuration or command error."
+        )
+        assert "WRONGTYPE" not in str(caught.value)
+        assert "not-a-hash" not in str(caught.value)
     finally:
         await backend._redis.delete(full_key)
 
@@ -257,7 +267,56 @@ def test_sync_wrong_type_key_is_configuration_error(
         client.set(full_key, "not-a-hash")
         with pytest.raises(RateLimitBackendConfigurationError) as caught:
             backend.check_and_increment(key, config)
-        assert isinstance(caught.value.__cause__, ResponseError)
+        cause = caught.value.__cause__
+        assert isinstance(cause, ResponseError)
+        assert "WRONGTYPE" in str(cause)
+        assert str(caught.value) == (
+            "Failed to execute Redis EVALSHA. Redis configuration or command error."
+        )
+        assert "WRONGTYPE" not in str(caught.value)
+        assert "not-a-hash" not in str(caught.value)
     finally:
         client.delete(full_key)
+        backend.close()
+
+
+@pytest.mark.asyncio
+async def test_readonly_error_reply_is_backend_unavailable(
+    backend: RedisBackend, config: RateLimitConfig
+) -> None:
+    """A Lua-generated READONLY reply is classified as backend unavailable."""
+    script = "return redis.error_reply('READONLY rl-test-secret')"
+    sha = await backend._redis.script_load(script)
+    backend._script_shas["token_bucket"] = sha
+    key = f"readonly_{uuid.uuid4().hex}"
+
+    with pytest.raises(RateLimitBackendUnavailableError) as caught:
+        await backend.check_and_increment(key, config)
+
+    assert type(caught.value) is RateLimitBackendUnavailableError
+    assert type(caught.value.__cause__) is ReadOnlyError
+    assert "rl-test-secret" in str(caught.value.__cause__)
+    assert str(caught.value) == ("Failed to execute Redis EVALSHA. Redis backend unavailable.")
+    assert "rl-test-secret" not in str(caught.value)
+
+
+def test_sync_readonly_error_reply_is_backend_unavailable(
+    redis_url: str, config: RateLimitConfig
+) -> None:
+    """The sync backend also classifies a READONLY reply as unavailable."""
+    client = Redis.from_url(redis_url)
+    backend = SyncRedisBackend(client=client, key_prefix="test:")
+    script = "return redis.error_reply('READONLY rl-test-secret')"
+    try:
+        sha = client.script_load(script)
+        backend._script_shas["token_bucket"] = sha
+        key = f"sync_readonly_{uuid.uuid4().hex}"
+        with pytest.raises(RateLimitBackendUnavailableError) as caught:
+            backend.check_and_increment(key, config)
+        assert type(caught.value) is RateLimitBackendUnavailableError
+        assert type(caught.value.__cause__) is ReadOnlyError
+        assert "rl-test-secret" in str(caught.value.__cause__)
+        assert str(caught.value) == ("Failed to execute Redis EVALSHA. Redis backend unavailable.")
+        assert "rl-test-secret" not in str(caught.value)
+    finally:
         backend.close()
