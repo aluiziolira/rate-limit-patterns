@@ -51,7 +51,6 @@ AUTH = "Redis authentication failed."
 AUTHZ = "Redis authorization failed."
 PERMISSION = "Redis permission denied."
 PROTOCOL = "Redis protocol configuration is invalid."
-CAPACITY = "Redis connection capacity exhausted."
 TLS_VERIFY = "Redis TLS certificate verification failed."
 TLS_ALERT = "Redis TLS handshake rejected."
 TLS_FILE = "Redis TLS certificate or key file could not be loaded."
@@ -225,8 +224,8 @@ CLASSIFIER_CASES = [
     _reason_case(
         "row-18-capacity-typed",
         lambda: MaxConnectionsError(_SECRET),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "row-19-refused-implicit-context",
@@ -276,20 +275,20 @@ CLASSIFIER_CASES = [
     _reason_case(
         "row-25-pool-too-many-connections",
         lambda: RedisConnectionError("Too many connections"),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "row-26-pool-no-connection-available",
         lambda: RedisConnectionError("No connection available."),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "row-27-server-max-clients-from-parser",
         _server_limit_error,
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "row-28-reply-busy",
@@ -547,26 +546,26 @@ CLASSIFIER_CASES = [
     _reason_case(
         "cluster-explicit-capacity",
         lambda: _cluster_with_cause(MaxConnectionsError()),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "capacity-typed-no-args",
         lambda: MaxConnectionsError(),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "capacity-typed-nested",
         lambda: _with_cause(_connection(), MaxConnectionsError()),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "capacity-server-nested",
         lambda: _with_cause(_connection(), RedisConnectionError("max number of clients reached")),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "capacity-blocking-timeout-cause",
@@ -574,8 +573,8 @@ CLASSIFIER_CASES = [
             RedisConnectionError("No connection available."),
             RedisTimeoutError(f"timeout {_SECRET}"),
         ),
-        C,
-        CAPACITY,
+        U,
+        UNAVAILABLE,
     ),
     _reason_case(
         "capacity-substring-negative",
@@ -686,6 +685,68 @@ CLASSIFIER_CASES = [
         UNAVAILABLE,
     ),
     _reason_case(
+        "cluster-unreachable-none",
+        lambda: RedisClusterException(
+            "Redis Cluster cannot be connected. Please provide at least one reachable node: None"
+        ),
+        U,
+        UNAVAILABLE,
+    ),
+    _reason_case(
+        "lua-embedded-readonly-dash",
+        lambda: ResponseError(
+            "Error running script (call to f_61636018f4e6b5817b89791bbed242f93fa089e3): "
+            "@user_script:1: -READONLY You can't write against a read only replica."
+        ),
+        U,
+        UNAVAILABLE,
+    ),
+    _reason_case(
+        "lua-embedded-oom-location",
+        lambda: ResponseError(
+            "Error running script (call to f_61636018f4e6b5817b89791bbed242f93fa089e3): "
+            "@user_script:1: OOM command not allowed when flagged"
+        ),
+        U,
+        UNAVAILABLE,
+    ),
+    _reason_case(
+        "lua-embedded-misconf-dash",
+        lambda: ResponseError(
+            "Error running script (call to f_61636018f4e6b5817b89791bbed242f93fa089e3): "
+            "@user_script:1: -MISCONF RDB cant persist."
+        ),
+        U,
+        UNAVAILABLE,
+    ),
+    _reason_case(
+        "lua-embedded-wrongtype-location",
+        lambda: ResponseError(
+            "Error running script (call to f_61636018f4e6b5817b89791bbed242f93fa089e3): "
+            "@user_script:1: WRONGTYPE Operation against a key holding the wrong kind of value"
+        ),
+        C,
+        CONFIG,
+    ),
+    _reason_case(
+        "command-unknown",
+        lambda: ResponseError(f"unknown command 'EVALSHA', with args beginning with: {_SECRET}"),
+        C,
+        CONFIG,
+    ),
+    _reason_case(
+        "command-wrong-number-of-arguments",
+        lambda: ResponseError("wrong number of arguments for 'evalsha' command"),
+        C,
+        CONFIG,
+    ),
+    _reason_case(
+        "command-syntax-error",
+        lambda: ResponseError("syntax error"),
+        C,
+        CONFIG,
+    ),
+    _reason_case(
         "noscript-terminal",
         lambda: NoScriptError(_SECRET),
         U,
@@ -703,6 +764,8 @@ for _reason in sorted(
         "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE",
         "TLSV1_ALERT_UNKNOWN_CA",
         "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+        "WRONG_VERSION_NUMBER",
+        "RECORD_LAYER_FAILURE",
     }
 ):
     CLASSIFIER_CASES.append(
@@ -711,6 +774,22 @@ for _reason in sorted(
             lambda reason=_reason: _with_cause(_connection(), _ssl_error(reason)),
             C,
             TLS_ALERT,
+        )
+    )
+
+for _reason in sorted(
+    {
+        "NO_CERTIFICATE_OR_CRL_FOUND",
+        "PEM_LIB",
+        "KEY_VALUES_MISMATCH",
+    }
+):
+    CLASSIFIER_CASES.append(
+        _reason_case(
+            f"tls-load-reason-{_reason}",
+            lambda reason=_reason: _with_cause(_connection(), _ssl_error(reason)),
+            C,
+            TLS_FILE,
         )
     )
 

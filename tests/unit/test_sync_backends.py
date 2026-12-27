@@ -70,7 +70,7 @@ CLASSIFICATION_CASES: list[tuple[Callable[[], BaseException], type[Exception]]] 
         RateLimitBackendConfigurationError,
     ),
     (lambda: DataError(_SECRET), RateLimitBackendConfigurationError),
-    (lambda: MaxConnectionsError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: MaxConnectionsError(_SECRET), RateLimitBackendUnavailableError),
     (lambda: ReadOnlyError(_SECRET), RateLimitBackendUnavailableError),
     (_connection_with_context, RateLimitBackendUnavailableError),
     (lambda: RedisError("generic rl-test-secret"), RateLimitBackendUnavailableError),

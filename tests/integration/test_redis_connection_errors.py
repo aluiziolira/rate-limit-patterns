@@ -129,7 +129,7 @@ async def test_redis_unix_wrongpass_is_configuration(mode: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_redis_server_maxclients_is_configuration(mode: str) -> None:
+async def test_redis_server_maxclients_is_unavailable(mode: str) -> None:
     async with _unix_server(b"-ERR max number of clients reached\r\n") as (
         path,
         received,
@@ -140,7 +140,7 @@ async def test_redis_server_maxclients_is_configuration(mode: str) -> None:
             client = redis.Redis.from_url(url)
             backend = SyncRedisBackend(client=client)
             try:
-                with pytest.raises(RateLimitBackendConfigurationError) as caught:
+                with pytest.raises(RateLimitBackendUnavailableError) as caught:
                     await asyncio.to_thread(backend.initialize)
             finally:
                 client.close()
@@ -152,7 +152,7 @@ async def test_redis_server_maxclients_is_configuration(mode: str) -> None:
         else:
             async_backend = RedisBackend(url=url)
             try:
-                with pytest.raises(RateLimitBackendConfigurationError) as caught:
+                with pytest.raises(RateLimitBackendUnavailableError) as caught:
                     await async_backend.initialize()
             finally:
                 await async_backend.close()
@@ -164,10 +164,7 @@ async def test_redis_server_maxclients_is_configuration(mode: str) -> None:
             assert type(inner) is RedisConnectionError
             assert inner.args == ("max number of clients reached",)
 
-    assert (
-        str(caught.value)
-        == "Failed to load Redis Lua scripts. Redis connection capacity exhausted."
-    )
+    assert str(caught.value) == "Failed to load Redis Lua scripts. Redis backend unavailable."
     assert _SECRET not in str(caught.value)
 
 
@@ -439,7 +436,7 @@ async def test_redis_check_classifies_local_pool_exhaustion(
             client = redis.Redis(connection_pool=pool)
             backend = SyncRedisBackend(client=client)
             backend._script_shas = {"token_bucket": "stale_sha"}
-            with pytest.raises(RateLimitBackendConfigurationError) as caught:
+            with pytest.raises(RateLimitBackendUnavailableError) as caught:
                 backend.check_and_increment("user:1", config)
         finally:
             pool.release(held)
@@ -479,7 +476,7 @@ async def test_redis_check_classifies_local_pool_exhaustion(
             async_client = redis.asyncio.Redis(connection_pool=async_pool)
             async_backend = RedisBackend(client=async_client)
             async_backend._script_shas = {"token_bucket": "stale_sha"}
-            with pytest.raises(RateLimitBackendConfigurationError) as caught:
+            with pytest.raises(RateLimitBackendUnavailableError) as caught:
                 await async_backend.check_and_increment("user:1", config)
         finally:
             await async_pool.release(held)
@@ -489,9 +486,7 @@ async def test_redis_check_classifies_local_pool_exhaustion(
     assert type(cause) is RedisConnectionError
     expected_message = "No connection available." if blocking else "Too many connections"
     assert cause.args == (expected_message,)
-    assert str(caught.value) == (
-        "Failed to execute Redis EVALSHA. Redis connection capacity exhausted."
-    )
+    assert str(caught.value) == ("Failed to execute Redis EVALSHA. Redis backend unavailable.")
     assert _SECRET not in str(caught.value)
     assert sent_commands == []
     if mode == "async" and blocking:

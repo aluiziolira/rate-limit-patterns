@@ -419,10 +419,6 @@ class TestFastAPIDependency:
             "missing-ca",
             "tls-verification",
             "mtls",
-            "server-max-clients",
-            "pool-ordinary",
-            "pool-blocking",
-            "typed-capacity",
         ],
     )
     def test_redis_connection_configuration_propagates_under_fail_open(
@@ -462,15 +458,6 @@ class TestFastAPIDependency:
                 ssl_error = ssl.SSLError(ssl.SSL_ERROR_SSL, "rl-test-secret")
                 ssl_error.reason = "TLSV13_ALERT_CERTIFICATE_REQUIRED"  # type: ignore[assignment]
                 injected_error.__context__ = ssl_error
-            elif case_id == "server-max-clients":
-                injected_error = RedisConnectionError("wrapper rl-test-secret")
-                injected_error.__cause__ = RedisConnectionError("max number of clients reached")
-            elif case_id == "pool-ordinary":
-                injected_error = RedisConnectionError("Too many connections")
-            elif case_id == "pool-blocking":
-                injected_error = RedisConnectionError("No connection available.")
-            else:
-                injected_error = MaxConnectionsError()
             redis_client.evalsha = AsyncMock(side_effect=injected_error)
             backend = RedisBackend(client=redis_client)
             backend._script_shas = {"token_bucket": "stale_sha"}
@@ -504,7 +491,16 @@ class TestFastAPIDependency:
     @pytest.mark.parametrize("failure_mode", ["fail_open", "fail_closed"])
     @pytest.mark.parametrize(
         "case_id",
-        ["readonly", "clusterdown", "busy", "double-noscript"],
+        [
+            "readonly",
+            "clusterdown",
+            "busy",
+            "double-noscript",
+            "server-max-clients",
+            "pool-ordinary",
+            "pool-blocking",
+            "typed-capacity",
+        ],
     )
     def test_redis_unavailable_applies_failure_policy(
         self,
@@ -533,8 +529,17 @@ class TestFastAPIDependency:
                 error: BaseException = ReadOnlyError("rl-test-secret")
             elif case_id == "clusterdown":
                 error = ClusterDownError("rl-test-secret")
-            else:
+            elif case_id == "busy":
                 error = ResponseError("BUSY rl-test-secret")
+            elif case_id == "server-max-clients":
+                error = RedisConnectionError("wrapper rl-test-secret")
+                error.__cause__ = RedisConnectionError("max number of clients reached")
+            elif case_id == "pool-ordinary":
+                error = RedisConnectionError("Too many connections")
+            elif case_id == "pool-blocking":
+                error = RedisConnectionError("No connection available.")
+            else:
+                error = MaxConnectionsError()
             redis_client.evalsha = AsyncMock(side_effect=error)
 
         backend = RedisBackend(client=redis_client)
