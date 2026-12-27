@@ -158,14 +158,14 @@ class SyncRedisBackend:
 
     def initialize(self) -> None:
         """Load Lua scripts into Redis."""
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         with self._init_lock:
             for script_name, script_content in iter_missing_scripts(self._script_shas):
                 try:
                     sha = self._redis.script_load(script_content)
-                except RedisError as exc:
-                    raise_redis_backend_error(exc)
+                except (RedisError, RedisClusterException) as exc:
+                    raise_redis_backend_error(exc, operation="load Redis Lua scripts")
                 self._script_shas[script_name] = sha
 
     def check_and_increment(
@@ -199,7 +199,7 @@ class SyncRedisBackend:
         args: list[Any],
         config: RateLimitConfig,
     ) -> list[Any]:
-        from redis.exceptions import NoScriptError, RedisError
+        from redis.exceptions import NoScriptError, RedisClusterException, RedisError
 
         try:
             return cast(list[Any], self._redis.evalsha(sha, len(keys), *keys, *args))
@@ -212,36 +212,38 @@ class SyncRedisBackend:
                 ) from exc
             try:
                 return cast(list[Any], self._redis.evalsha(new_sha, len(keys), *keys, *args))
-            except RedisError as retry_exc:
-                raise_redis_backend_error(retry_exc)
-        except RedisError as exc:
-            raise_redis_backend_error(exc)
+            except (RedisError, RedisClusterException) as retry_exc:
+                raise_redis_backend_error(
+                    retry_exc, operation="retry Redis EVALSHA after script reload"
+                )
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="execute Redis EVALSHA")
 
     def _reload_scripts(self) -> None:
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         self._script_shas.clear()
         for script_name, script_content in iter_missing_scripts(self._script_shas):
             try:
                 sha = self._redis.script_load(script_content)
-            except RedisError as exc:
-                raise_redis_backend_error(exc)
+            except (RedisError, RedisClusterException) as exc:
+                raise_redis_backend_error(exc, operation="reload Redis Lua scripts")
             self._script_shas[script_name] = sha
 
     def reset(self, key: str) -> None:
         """Reset the rate limit state for a key."""
         full_key = self._apply_prefix(key)
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         try:
             self._redis.delete(full_key)
-        except RedisError as exc:
-            raise_redis_backend_error(exc)
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="reset Redis rate limit state")
 
     def get_metrics(self, key: str) -> dict[str, Any]:
         """Get metrics for a specific key."""
         full_key = self._apply_prefix(key)
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         try:
             key_type = decode_key_type(self._redis.type(full_key))
@@ -261,15 +263,22 @@ class SyncRedisBackend:
                 if count > 0:
                     oldest = self._redis.zrange(full_key, 0, 0, withscores=True)
                 return zset_metrics(full_key, count, oldest)
-        except RedisError as exc:
-            raise_redis_backend_error(exc)
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="read Redis rate limit metrics")
 
         return {"key": full_key, "storage_type": key_type}
 
     def close(self) -> None:
-        """Close the Redis connection."""
-        if hasattr(self._redis, "close"):
+        """Close the supplied Redis client and translate Redis shutdown errors."""
+        if not hasattr(self._redis, "close"):
+            return
+
+        from redis.exceptions import RedisClusterException, RedisError
+
+        try:
             self._redis.close()
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="close Redis client")
 
 
 if TYPE_CHECKING:

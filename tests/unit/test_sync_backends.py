@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 from redis.exceptions import (
     AuthenticationError,
     AuthorizationError,
     ClusterCrossSlotError,
+    ClusterError,
+    DataError,
+    MaxConnectionsError,
+    NoPermissionError,
     NoScriptError,
+    ReadOnlyError,
+    RedisClusterException,
     RedisError,
     ResponseError,
+    SlotNotCoveredError,
 )
 from redis.exceptions import (
     ConnectionError as RedisConnectionError,
 )
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from rate_limit_patterns.backend._redis_shared import LUA_SCRIPTS
 from rate_limit_patterns.backend.sync import SyncLocalBackend, SyncRedisBackend, _LocalEntry
 from rate_limit_patterns.exceptions import (
     RateLimitBackendConfigurationError,
@@ -28,15 +37,167 @@ from rate_limit_patterns.exceptions import (
 from rate_limit_patterns.limiter import SyncRateLimiter
 from rate_limit_patterns.models import RateLimitConfig
 
-CLASSIFICATION_CASES = [
-    (ResponseError("WRONGTYPE secret"), RateLimitBackendConfigurationError),
-    (ResponseError("invalid Lua secret"), RateLimitBackendConfigurationError),
-    (ClusterCrossSlotError(), RateLimitBackendConfigurationError),
-    (RedisError("generic secret"), RateLimitBackendConfigurationError),
-    (AuthenticationError("auth secret"), RateLimitBackendConfigurationError),
-    (AuthorizationError("authz secret"), RateLimitBackendConfigurationError),
-    (RedisConnectionError("down secret"), RateLimitBackendUnavailableError),
-    (RedisTimeoutError("timeout secret"), RateLimitBackendUnavailableError),
+_SECRET = "rl-test-secret"
+
+
+def _cluster_with_cause(cause: BaseException) -> RedisClusterException:
+    outer = RedisClusterException("cluster startup rl-test-secret")
+    outer.__cause__ = cause
+    return outer
+
+
+def _cluster_with_implicit_context() -> RedisClusterException:
+    outer = RedisClusterException("cluster command rl-test-secret")
+    outer.__context__ = RedisConnectionError("socket rl-test-secret")
+    outer.__suppress_context__ = False
+    return outer
+
+
+def _connection_with_context() -> RedisConnectionError:
+    outer = RedisConnectionError("Error 111 connecting to rl-test-secret:6379. Connection refused.")
+    outer.__context__ = ConnectionRefusedError("rl-test-secret")
+    return outer
+
+
+CLASSIFICATION_CASES: list[tuple[Callable[[], BaseException], type[Exception]]] = [
+    (lambda: AuthenticationError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: NoPermissionError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: AuthorizationError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: ClusterCrossSlotError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: ResponseError("WRONGTYPE rl-test-secret"), RateLimitBackendConfigurationError),
+    (
+        lambda: ResponseError("Error compiling script (new function): rl-test-secret"),
+        RateLimitBackendConfigurationError,
+    ),
+    (lambda: DataError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: MaxConnectionsError(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: ReadOnlyError(_SECRET), RateLimitBackendUnavailableError),
+    (_connection_with_context, RateLimitBackendUnavailableError),
+    (lambda: RedisError("generic rl-test-secret"), RateLimitBackendUnavailableError),
+    (lambda: RedisClusterException(_SECRET), RateLimitBackendConfigurationError),
+    (lambda: SlotNotCoveredError(_SECRET), RateLimitBackendUnavailableError),
+    (lambda: ClusterError("TTL exhausted rl-test-secret"), RateLimitBackendUnavailableError),
+    (
+        lambda: _cluster_with_cause(RedisConnectionError("socket rl-test-secret")),
+        RateLimitBackendUnavailableError,
+    ),
+    (
+        lambda: _cluster_with_cause(RedisTimeoutError("timeout rl-test-secret")),
+        RateLimitBackendUnavailableError,
+    ),
+    (
+        lambda: _cluster_with_cause(AuthenticationError(_SECRET)),
+        RateLimitBackendConfigurationError,
+    ),
+    (_cluster_with_implicit_context, RateLimitBackendConfigurationError),
+]
+
+CLASSIFICATION_CASE_IDS = [
+    "auth",
+    "permission",
+    "authorization",
+    "typed-cross-slot",
+    "wrongtype",
+    "lua-compile",
+    "data-error",
+    "typed-capacity",
+    "readonly",
+    "refused",
+    "bare-redis-error",
+    "cluster-generic",
+    "slot-not-covered",
+    "cluster-ttl",
+    "cluster-explicit-connection",
+    "cluster-explicit-timeout",
+    "cluster-explicit-auth",
+    "cluster-implicit-only",
+]
+
+
+def _new_sync_client(**overrides: MagicMock) -> MagicMock:
+    client = MagicMock()
+    client.evalsha = MagicMock()
+    client.script_load = MagicMock(return_value="sha")
+    client.delete = MagicMock()
+    client.type = MagicMock()
+    client.hmget = MagicMock()
+    client.zcard = MagicMock()
+    client.zrange = MagicMock()
+    for name, mock in overrides.items():
+        setattr(client, name, mock)
+    return client
+
+
+def _assert_translation(
+    caught: pytest.ExceptionInfo[BaseException],
+    expected: type[Exception],
+    error: BaseException,
+    action: str,
+) -> None:
+    assert type(caught.value) is expected
+    assert caught.value.__cause__ is error
+    assert str(caught.value).startswith(f"Failed to {action}. ")
+    assert _SECRET not in str(caught.value)
+
+
+def _connection_script_load_error() -> RedisConnectionError:
+    return RedisConnectionError("load failed")
+
+
+def _lua_script_load_error() -> ResponseError:
+    return ResponseError(f"Error compiling script (new function): {_SECRET}")
+
+
+def _wrapped_auth_script_load_error() -> RedisConnectionError:
+    outer = RedisConnectionError(f"wrapper {_SECRET}")
+    outer.__cause__ = AuthenticationError(_SECRET)
+    return outer
+
+
+INIT_ERROR_CASES = [
+    pytest.param(
+        _connection_script_load_error,
+        RateLimitBackendUnavailableError,
+        id="connection",
+    ),
+    pytest.param(
+        _lua_script_load_error,
+        RateLimitBackendConfigurationError,
+        id="lua-compile",
+    ),
+    pytest.param(
+        _wrapped_auth_script_load_error,
+        RateLimitBackendConfigurationError,
+        id="wrapped-auth",
+    ),
+]
+
+CLOSE_ERROR_CASES = [
+    pytest.param(
+        lambda: NoPermissionError(f"acl {_SECRET}"),
+        RateLimitBackendConfigurationError,
+        id="permission",
+    ),
+    pytest.param(
+        lambda: RedisConnectionError(f"down {_SECRET}"),
+        RateLimitBackendUnavailableError,
+        id="connection",
+    ),
+    pytest.param(
+        lambda: ClusterError(f"TTL exhausted {_SECRET}"),
+        RateLimitBackendUnavailableError,
+        id="cluster-ttl",
+    ),
+    pytest.param(
+        lambda: RedisClusterException(f"cluster command {_SECRET}"),
+        RateLimitBackendConfigurationError,
+        id="cluster-generic",
+    ),
+    pytest.param(
+        lambda: SlotNotCoveredError(f"slot topology {_SECRET}"),
+        RateLimitBackendUnavailableError,
+        id="slot-not-covered",
+    ),
 ]
 
 
@@ -296,10 +457,29 @@ def test_sync_rate_limiter_closes_on_failed_enter() -> None:
     assert backend.closed is True
 
 
-def test_sync_redis_context_manager_closes_client_on_script_load_failure() -> None:
+@pytest.mark.parametrize(
+    ("error_factory", "expected"),
+    [
+        pytest.param(
+            _connection_script_load_error,
+            RateLimitBackendUnavailableError,
+            id="connection",
+        ),
+        pytest.param(
+            _lua_script_load_error,
+            RateLimitBackendConfigurationError,
+            id="lua-compile",
+        ),
+    ],
+)
+def test_sync_redis_context_manager_closes_client_on_script_load_failure(
+    error_factory: Callable[[], BaseException],
+    expected: type[Exception],
+) -> None:
     """Injected sync Redis clients are closed when script load fails in __enter__."""
+    error = error_factory()
     mock_redis = MagicMock()
-    mock_redis.script_load.side_effect = RedisConnectionError("script load failed")
+    mock_redis.script_load.side_effect = error
 
     backend = SyncRedisBackend(client=mock_redis)
     config = RateLimitConfig(
@@ -310,11 +490,14 @@ def test_sync_redis_context_manager_closes_client_on_script_load_failure() -> No
     )
     limiter = SyncRateLimiter(backend=backend, config=config)
 
-    with pytest.raises(RateLimitBackendUnavailableError):
+    with pytest.raises(expected) as caught:
         with limiter:
-            pass
+            pytest.fail("failed entry must not execute the context body")
 
-    mock_redis.close.assert_called()
+    assert type(caught.value) is expected
+    assert caught.value.__cause__ is error
+    assert _SECRET not in str(caught.value)
+    mock_redis.close.assert_called_once_with()
 
 
 def test_sync_redis_backend_uses_evalsha() -> None:
@@ -384,15 +567,39 @@ def test_sync_redis_initialize_raises_on_error() -> None:
 
 
 @pytest.mark.parametrize("fail_at", [1, 2])
-def test_sync_redis_initialize_completes_partial_cache_on_retry(fail_at: int) -> None:
+@pytest.mark.parametrize(
+    ("error_factory", "expected"),
+    [
+        pytest.param(
+            _connection_script_load_error,
+            RateLimitBackendUnavailableError,
+            id="connection",
+        ),
+        pytest.param(
+            _lua_script_load_error,
+            RateLimitBackendConfigurationError,
+            id="lua-compile",
+        ),
+    ],
+)
+def test_sync_redis_initialize_completes_partial_cache_on_retry(
+    fail_at: int,
+    error_factory: Callable[[], BaseException],
+    expected: type[Exception],
+) -> None:
+    error = error_factory()
     client = MagicMock()
-    client.script_load.side_effect = [f"sha-{i}" for i in range(fail_at)] + [
-        RedisConnectionError("load")
-    ]
+    client.script_load.side_effect = [f"sha-{i}" for i in range(fail_at)] + [error]
     backend = SyncRedisBackend(client=client)
 
-    with pytest.raises(RateLimitBackendUnavailableError):
+    with pytest.raises(expected) as caught:
         backend.initialize()
+
+    assert type(caught.value) is expected
+    assert caught.value.__cause__ is error
+    assert _SECRET not in str(caught.value)
+    assert set(backend._script_shas) == set(LUA_SCRIPTS[:fail_at])
+    client.close.assert_not_called()
 
     client.script_load.reset_mock(side_effect=True)
     client.script_load.return_value = "retry-sha"
@@ -461,10 +668,10 @@ def test_sync_redis_evalsha_recovers_from_noscript() -> None:
     """NOSCRIPT triggers reload and retry."""
     mock_redis = MagicMock()
     mock_redis.evalsha.side_effect = [
-        NoScriptError("missing"),
-        [1, 1, 0, 1700000000, 1],
+        NoScriptError("first miss"),
+        [1, 1, 0, 1705680000, 1],
     ]
-    mock_redis.script_load.return_value = "new_sha"
+    mock_redis.script_load.side_effect = ["new_token", "new_window", "new_leak"]
 
     backend = SyncRedisBackend(client=mock_redis)
     backend._script_shas = {"token_bucket": "stale_sha"}
@@ -472,14 +679,23 @@ def test_sync_redis_evalsha_recovers_from_noscript() -> None:
     config = RateLimitConfig(
         algorithm="token_bucket",
         limit=1,
-        period=1,
+        period=60,
         burst_size=1,
     )
 
-    result = backend.check_and_increment("user:1", config)
+    result = backend.check_and_increment("user:123", config, now=1700000000.0)
 
     assert result.allowed is True
-    assert mock_redis.evalsha.call_count == 2
+    assert mock_redis.script_load.call_count == 3
+    assert mock_redis.evalsha.call_args_list == [
+        call("stale_sha", 1, "user:123", 1, config.tokens_per_second, 1700000000.0),
+        call("new_token", 1, "user:123", 1, config.tokens_per_second, 1700000000.0),
+    ]
+    assert backend._script_shas == {
+        "token_bucket": "new_token",
+        "sliding_window": "new_window",
+        "leaky_bucket": "new_leak",
+    }
 
 
 @pytest.mark.parametrize(
@@ -487,30 +703,36 @@ def test_sync_redis_evalsha_recovers_from_noscript() -> None:
     [
         RedisConnectionError("down after reload"),
         RedisTimeoutError("timeout after reload"),
+        NoScriptError("rl-test-secret second miss"),
     ],
-    ids=["connection", "timeout"],
+    ids=["connection", "timeout", "second-noscript"],
 )
 def test_sync_redis_noscript_retry_translates_errors(retry_error: Exception) -> None:
     """Errors raised by the post-NOSCRIPT retry become backend-unavailable."""
+    config = RateLimitConfig(
+        algorithm="token_bucket",
+        limit=1,
+        period=60,
+        burst_size=1,
+    )
+    first = NoScriptError("first miss")
     mock_redis = MagicMock()
-    mock_redis.evalsha.side_effect = [NoScriptError("missing"), retry_error]
-    mock_redis.script_load.return_value = "new_sha"
+    mock_redis.evalsha.side_effect = [first, retry_error]
+    mock_redis.script_load.side_effect = ["new_token", "new_window", "new_leak"]
 
     backend = SyncRedisBackend(client=mock_redis)
     backend._script_shas = {"token_bucket": "stale_sha"}
 
-    config = RateLimitConfig(
-        algorithm="token_bucket",
-        limit=1,
-        period=1,
-        burst_size=1,
-    )
+    with pytest.raises(RateLimitBackendUnavailableError) as caught:
+        backend.check_and_increment("user:123", config, now=1700000000.0)
 
-    with pytest.raises(RateLimitBackendUnavailableError):
-        backend.check_and_increment("user:1", config)
-
-    assert mock_redis.script_load.called
-    assert mock_redis.evalsha.call_count == 2
+    assert caught.value.__cause__ is retry_error
+    assert _SECRET not in str(caught.value)
+    assert mock_redis.script_load.call_count == 3
+    assert mock_redis.evalsha.call_args_list == [
+        call("stale_sha", 1, "user:123", 1, config.tokens_per_second, 1700000000.0),
+        call("new_token", 1, "user:123", 1, config.tokens_per_second, 1700000000.0),
+    ]
 
 
 def test_sync_redis_evalsha_translates_connection_errors() -> None:
@@ -680,42 +902,121 @@ def test_sync_redis_prefix_and_close() -> None:
     mock_redis.close.assert_called_once()
 
 
-@pytest.mark.parametrize(("error", "expected"), CLASSIFICATION_CASES)
-def test_sync_redis_classifies_errors(error: Exception, expected: type[Exception]) -> None:
-    """Only genuine connection/timeout failures are backend-unavailable."""
-    client = MagicMock()
-    for name in ("evalsha", "delete", "type", "script_load"):
-        getattr(client, name).side_effect = error
-    backend = SyncRedisBackend(client=client)
-    backend._script_shas = {"token_bucket": "sha"}
+@pytest.mark.parametrize(
+    ("make_error", "expected"), CLASSIFICATION_CASES, ids=CLASSIFICATION_CASE_IDS
+)
+def test_sync_redis_classifies_errors(
+    make_error: Callable[[], BaseException],
+    expected: type[Exception],
+) -> None:
+    """Translate Redis failures consistently across backend operations."""
     config = RateLimitConfig(algorithm="token_bucket", limit=1, period=1, burst_size=1)
 
-    operations = (
-        lambda: backend.check_and_increment("user:1", config),
-        lambda: backend.reset("user:1"),
-        lambda: backend.get_metrics("user:1"),
-        backend.initialize,
-    )
-    for operation in operations:
-        with pytest.raises(expected) as caught:
-            operation()
-        assert caught.value.__cause__ is error
-        assert "secret" not in str(caught.value)
-
-    client.evalsha.reset_mock()
-    client.evalsha.side_effect = NoScriptError("missing")
-    backend._script_shas = {"token_bucket": "stale_sha"}
+    error = make_error()
+    client = _new_sync_client(evalsha=MagicMock(side_effect=error))
+    backend = SyncRedisBackend(client=client)
+    backend._script_shas = {"token_bucket": "sha"}
     with pytest.raises(expected) as caught:
         backend.check_and_increment("user:1", config)
-    assert caught.value.__cause__ is error
+    _assert_translation(caught, expected, error, "execute Redis EVALSHA")
     assert client.evalsha.call_count == 1
+    assert client.evalsha.call_args.args[0] == "sha"
 
-    client.evalsha.reset_mock()
-    client.evalsha.side_effect = [NoScriptError("missing"), error]
-    client.script_load.side_effect = None
-    client.script_load.return_value = "new_sha"
+    error = make_error()
+    client = _new_sync_client(delete=MagicMock(side_effect=error))
+    backend = SyncRedisBackend(client=client)
+    with pytest.raises(expected) as caught:
+        backend.reset("user:1")
+    _assert_translation(caught, expected, error, "reset Redis rate limit state")
+    assert client.delete.call_count == 1
+    assert client.delete.call_args.args == ("user:1",)
+
+    error = make_error()
+    client = _new_sync_client(type=MagicMock(side_effect=error))
+    backend = SyncRedisBackend(client=client)
+    with pytest.raises(expected) as caught:
+        backend.get_metrics("user:1")
+    _assert_translation(caught, expected, error, "read Redis rate limit metrics")
+    assert client.type.call_count == 1
+    assert client.type.call_args.args == ("user:1",)
+
+    error = make_error()
+    client = _new_sync_client(script_load=MagicMock(side_effect=error))
+    backend = SyncRedisBackend(client=client)
+    with pytest.raises(expected) as caught:
+        backend.initialize()
+    _assert_translation(caught, expected, error, "load Redis Lua scripts")
+    assert client.script_load.call_count == 1
+
+    error = make_error()
+    client = _new_sync_client(
+        evalsha=MagicMock(side_effect=NoScriptError("missing")),
+        script_load=MagicMock(side_effect=error),
+    )
+    backend = SyncRedisBackend(client=client)
     backend._script_shas = {"token_bucket": "stale_sha"}
     with pytest.raises(expected) as caught:
         backend.check_and_increment("user:1", config)
-    assert caught.value.__cause__ is error
+    _assert_translation(caught, expected, error, "reload Redis Lua scripts")
+    assert client.evalsha.call_count == 1
+    assert client.script_load.call_count == 1
+
+    error = make_error()
+    client = _new_sync_client(
+        evalsha=MagicMock(side_effect=[NoScriptError("missing"), error]),
+        script_load=MagicMock(side_effect=["new_token", "new_window", "new_leak"]),
+    )
+    backend = SyncRedisBackend(client=client)
+    backend._script_shas = {"token_bucket": "stale_sha"}
+    with pytest.raises(expected) as caught:
+        backend.check_and_increment("user:1", config)
+    _assert_translation(caught, expected, error, "retry Redis EVALSHA after script reload")
     assert client.evalsha.call_count == 2
+    assert client.script_load.call_count == 3
+
+
+@pytest.mark.parametrize(("make_error", "expected"), CLOSE_ERROR_CASES)
+def test_sync_redis_close_translates_redis_errors(
+    make_error: Callable[[], BaseException],
+    expected: type[Exception],
+) -> None:
+    error = make_error()
+    client = MagicMock()
+    client.close.side_effect = error
+    backend = SyncRedisBackend(client=client)
+    backend._script_shas = {"token_bucket": "sha"}
+
+    with pytest.raises(expected) as caught:
+        backend.close()
+
+    _assert_translation(caught, expected, error, "close Redis client")
+    client.close.assert_called_once_with()
+    assert backend._redis is client
+    assert backend._script_shas == {"token_bucket": "sha"}
+
+
+def test_sync_redis_failed_entry_preserves_cluster_error_when_close_fails() -> None:
+    load_error = RedisClusterException("load secret")
+    close_error = SlotNotCoveredError("shutdown secret")
+    client = MagicMock()
+    client.script_load.side_effect = load_error
+    client.close.side_effect = close_error
+    backend = SyncRedisBackend(client=client)
+    config = RateLimitConfig(
+        algorithm="token_bucket",
+        limit=1,
+        period=1,
+        burst_size=1,
+    )
+    limiter = SyncRateLimiter(backend=backend, config=config)
+
+    with pytest.raises(RateLimitBackendConfigurationError) as caught:
+        with limiter:
+            pytest.fail("failed entry must not execute the context body")
+
+    assert type(caught.value) is RateLimitBackendConfigurationError
+    assert caught.value.__cause__ is load_error
+    notes = " ".join(getattr(caught.value, "__notes__", ()))
+    assert "RateLimitBackendUnavailableError" in notes
+    assert "shutdown secret" not in notes
+    client.close.assert_called_once_with()

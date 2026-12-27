@@ -7,9 +7,11 @@ Pure helpers used by both the async ``RedisBackend`` and the synchronous
 from __future__ import annotations
 
 import importlib.resources
+import re
+import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from rate_limit_patterns.exceptions import (
     RateLimitBackendConfigurationError,
@@ -18,23 +20,253 @@ from rate_limit_patterns.exceptions import (
 from rate_limit_patterns.models import RateLimitConfig, RateLimitResult
 
 if TYPE_CHECKING:
-    from redis.exceptions import RedisError
+    from redis.exceptions import RedisClusterException, RedisError
 
 LUA_SCRIPTS = ("token_bucket", "sliding_window", "leaky_bucket")
 REDIS_TIME_SENTINEL = -1
 
 HASH_METRIC_FIELDS = ("tokens", "last_refill", "queue_size", "last_leak")
 
+RedisOperation = Literal[
+    "load Redis Lua scripts",
+    "reload Redis Lua scripts",
+    "execute Redis EVALSHA",
+    "retry Redis EVALSHA after script reload",
+    "reset Redis rate limit state",
+    "read Redis rate limit metrics",
+    "close Redis client",
+]
 
-def raise_redis_backend_error(exc: RedisError) -> NoReturn:
-    """Translate Redis errors so only genuine connection/timeout failures are outages."""
+_REDIS_PROTOCOL_ERROR_MESSAGES = frozenset(
+    {
+        "protocol must be either 2 or 3",
+        "protocol must be an integer",
+    }
+)
+_REDIS_CAPACITY_ERROR_MESSAGES = frozenset(
+    {
+        "max number of clients reached",
+        "Too many connections",
+        "No connection available.",
+    }
+)
+_REDIS_TLS_SETUP_FRAMES = frozenset(
+    {
+        ("redis.connection", "SSLConnection._wrap_socket_with_ssl"),
+        ("redis.asyncio.connection", "RedisSSLContext.get"),
+    }
+)
+_REDIS_TLS_LEGACY_SETUP_FRAME = ("redis.connection", "SSLConnection._connect")
+_REDIS_TLS_PLAIN_CONNECT_FRAME = ("redis.connection", "Connection._connect")
+_REDIS_TLS_REJECTION_REASONS = frozenset(
+    {
+        "SSLV3_ALERT_BAD_CERTIFICATE",
+        "SSLV3_ALERT_CERTIFICATE_EXPIRED",
+        "SSLV3_ALERT_CERTIFICATE_REVOKED",
+        "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+        "SSLV3_ALERT_HANDSHAKE_FAILURE",
+        "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE",
+        "TLSV1_ALERT_UNKNOWN_CA",
+        "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+    }
+)
+_REDIS_ERROR_CHAIN_LIMIT = 16
+_REDIS_INVALID_SSL_REQS_PREFIX = "Invalid SSL Certificate Requirements Flag: "
+_REDIS_UNAVAILABLE_REPLY_CODES = frozenset(
+    {
+        "READONLY",
+        "CLUSTERDOWN",
+        "MASTERDOWN",
+        "TRYAGAIN",
+        "OOM",
+        "LOADING",
+        "BUSY",
+        "MISCONF",
+        "NOREPLICAS",
+    }
+)
+_REDIS_CONFIGURATION_REPLY_CODES = frozenset({"NOPERM", "CROSSSLOT", "WRONGTYPE"})
+_REDIS_LUA_ERROR_PREFIXES = (
+    "Error compiling script ",
+    "Error running script ",
+    "user_script:",
+    "@user_script:",
+)
+_REDIS_LUA_ERROR_LOCATION = re.compile(r" script: [0-9a-f]{40}, on @?user_script:[0-9]+\.\Z")
+
+
+def _redis_access_error_reason(exc: BaseException) -> str | None:
     from redis import exceptions
 
-    if isinstance(exc, (exceptions.AuthenticationError, exceptions.AuthorizationError)):
-        raise RateLimitBackendConfigurationError("Redis authentication failed.") from exc
-    if isinstance(exc, (exceptions.ConnectionError, exceptions.TimeoutError)):
-        raise RateLimitBackendUnavailableError("Redis backend unavailable.") from exc
-    raise RateLimitBackendConfigurationError("Redis configuration or response error.") from exc
+    if isinstance(
+        exc,
+        (
+            exceptions.AuthenticationError,
+            exceptions.AuthenticationWrongNumberOfArgsError,
+        ),
+    ):
+        return "Redis authentication failed."
+    if isinstance(exc, exceptions.AuthorizationError):
+        return "Redis authorization failed."
+    if isinstance(exc, exceptions.NoPermissionError):
+        return "Redis permission denied."
+    return None
+
+
+def _redis_error_chain(exc: BaseException) -> Iterator[BaseException]:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    for _ in range(_REDIS_ERROR_CHAIN_LIMIT):
+        if current is None or id(current) in seen:
+            return
+        seen.add(id(current))
+        yield current
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        current = cause
+
+
+def _is_redis_tls_file_error(exc: BaseException) -> bool:
+    if not isinstance(exc, (FileNotFoundError, PermissionError)):
+        return False
+
+    from redis import connection as redis_connection
+
+    ssl_connection = getattr(redis_connection, "SSLConnection", None)
+    modern_ssl = ssl_connection is not None and hasattr(ssl_connection, "_wrap_socket_with_ssl")
+    legacy_frame_seen = False
+
+    tb = exc.__traceback__
+    while tb is not None:
+        frame = tb.tb_frame
+        location = (frame.f_globals.get("__name__"), frame.f_code.co_qualname)
+        if location in _REDIS_TLS_SETUP_FRAMES:
+            return True
+        if not modern_ssl and location == _REDIS_TLS_LEGACY_SETUP_FRAME:
+            legacy_frame_seen = True
+        elif legacy_frame_seen and location == _REDIS_TLS_PLAIN_CONNECT_FRAME:
+            return False
+        tb = tb.tb_next
+
+    return legacy_frame_seen
+
+
+def _redis_connection_configuration_reason(exc: BaseException) -> str | None:
+    from redis import exceptions
+
+    for error in _redis_error_chain(exc):
+        access_reason = _redis_access_error_reason(error)
+        if access_reason is not None:
+            return access_reason
+        if isinstance(error, exceptions.MaxConnectionsError):
+            return "Redis connection capacity exhausted."
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return "Redis TLS certificate verification failed."
+        if (
+            isinstance(error, ssl.SSLError)
+            and getattr(error, "reason", None) in _REDIS_TLS_REJECTION_REASONS
+        ):
+            return "Redis TLS handshake rejected."
+        if _is_redis_tls_file_error(error):
+            return "Redis TLS certificate or key file could not be loaded."
+        if type(error) is exceptions.ConnectionError and len(error.args) == 1:
+            message = error.args[0]
+            if isinstance(message, str):
+                if message in _REDIS_PROTOCOL_ERROR_MESSAGES:
+                    return "Redis protocol configuration is invalid."
+                if message in _REDIS_CAPACITY_ERROR_MESSAGES:
+                    return "Redis connection capacity exhausted."
+    return None
+
+
+def raise_redis_backend_error(
+    exc: RedisError | RedisClusterException,
+    *,
+    operation: RedisOperation,
+) -> NoReturn:
+    """Translate a Redis failure with a fixed operation and diagnostic reason."""
+    from redis import exceptions
+
+    prefix = f"Failed to {operation}."
+
+    if isinstance(exc, exceptions.SlotNotCoveredError):
+        raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
+
+    classified: BaseException = exc
+    if isinstance(exc, exceptions.RedisClusterException):
+        cause = exc.__cause__
+        if isinstance(cause, (exceptions.ConnectionError, exceptions.TimeoutError)):
+            classified = cause
+        else:
+            raise RateLimitBackendConfigurationError(
+                f"{prefix} Redis Cluster configuration or command error."
+            ) from exc
+
+    access_reason = _redis_access_error_reason(classified)
+    if access_reason is not None:
+        raise RateLimitBackendConfigurationError(f"{prefix} {access_reason}") from exc
+
+    if isinstance(classified, exceptions.BusyLoadingError):
+        raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
+
+    if isinstance(classified, exceptions.ConnectionError):
+        configuration_reason = _redis_connection_configuration_reason(classified)
+        if configuration_reason is not None:
+            raise RateLimitBackendConfigurationError(f"{prefix} {configuration_reason}") from exc
+        raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
+
+    if isinstance(classified, exceptions.TimeoutError):
+        raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
+
+    if isinstance(classified, exceptions.NoScriptError):
+        raise RateLimitBackendUnavailableError(f"{prefix} Redis script unavailable.") from exc
+
+    if isinstance(classified, (exceptions.DataError, exceptions.ClusterCrossSlotError)):
+        raise RateLimitBackendConfigurationError(
+            f"{prefix} Redis configuration or command error."
+        ) from exc
+
+    if (
+        type(classified) is exceptions.RedisError
+        and len(classified.args) == 1
+        and isinstance(classified.args[0], str)
+        and classified.args[0].startswith(_REDIS_INVALID_SSL_REQS_PREFIX)
+    ):
+        raise RateLimitBackendConfigurationError(
+            f"{prefix} Redis TLS configuration is invalid."
+        ) from exc
+
+    if isinstance(
+        classified,
+        (
+            exceptions.ReadOnlyError,
+            exceptions.ClusterError,
+            exceptions.TryAgainError,
+            exceptions.OutOfMemoryError,
+            exceptions.AskError,
+        ),
+    ):
+        raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
+
+    if isinstance(classified, exceptions.ResponseError):
+        message = str(classified).removeprefix("ERR ")
+        code = message.partition(" ")[0]
+        if code in _REDIS_UNAVAILABLE_REPLY_CODES:
+            raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
+        if (
+            code in _REDIS_CONFIGURATION_REPLY_CODES
+            or message.startswith(_REDIS_LUA_ERROR_PREFIXES)
+            or _REDIS_LUA_ERROR_LOCATION.search(message) is not None
+        ):
+            reason = (
+                "Redis permission denied."
+                if code == "NOPERM"
+                else "Redis configuration or command error."
+            )
+            raise RateLimitBackendConfigurationError(f"{prefix} {reason}") from exc
+
+    raise RateLimitBackendUnavailableError(f"{prefix} Redis backend unavailable.") from exc
 
 
 def load_lua_script(script_name: str) -> str:

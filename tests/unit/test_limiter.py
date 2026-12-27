@@ -1,16 +1,21 @@
 """Unit tests for RateLimiter facade."""
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 
 from rate_limit_patterns import RateLimitConfig, RateLimiter, RateLimitResult
 from rate_limit_patterns.backend.local import LocalBackend
 from rate_limit_patterns.backend.redis import RedisBackend
-from rate_limit_patterns.exceptions import RateLimitBackendUnavailableError
+from rate_limit_patterns.exceptions import (
+    RateLimitBackendConfigurationError,
+    RateLimitBackendUnavailableError,
+)
 
 
 class PrefixedBackend:
@@ -193,12 +198,31 @@ class TestRateLimiter:
         assert backend.closed is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error_factory", "expected"),
+        [
+            pytest.param(
+                lambda: RedisConnectionError("script load failed"),
+                RateLimitBackendUnavailableError,
+                id="connection",
+            ),
+            pytest.param(
+                lambda: ResponseError("Error compiling script (new function): rl-test-secret"),
+                RateLimitBackendConfigurationError,
+                id="lua-compile",
+            ),
+        ],
+    )
     async def test_redis_context_manager_closes_client_on_script_load_failure(
-        self, config: RateLimitConfig
+        self,
+        config: RateLimitConfig,
+        error_factory: Callable[[], BaseException],
+        expected: type[Exception],
     ) -> None:
         """URL-created Redis clients are closed when script load fails in __aenter__."""
+        error = error_factory()
         mock_redis = MagicMock()
-        mock_redis.script_load = AsyncMock(side_effect=RedisConnectionError("script load failed"))
+        mock_redis.script_load = AsyncMock(side_effect=error)
         mock_redis.aclose = AsyncMock()
 
         with patch(
@@ -208,9 +232,13 @@ class TestRateLimiter:
             backend = RedisBackend(url="redis://localhost")
             limiter = RateLimiter(backend=backend, config=config)
 
-            with pytest.raises(RateLimitBackendUnavailableError):
+            with pytest.raises(expected) as caught:
                 async with limiter:
-                    pass
+                    pytest.fail("failed entry must not execute the context body")
 
-            mock_redis.aclose.assert_awaited()
+            assert type(caught.value) is expected
+            assert caught.value.__cause__ is error
+            assert "rl-test-secret" not in str(caught.value)
+            mock_redis.aclose.assert_awaited_once()
             assert backend._redis is None
+            assert backend._script_shas == {}

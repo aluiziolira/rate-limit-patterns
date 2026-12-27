@@ -128,7 +128,7 @@ class RedisBackend:
 
         This method can be called multiple times safely.
         """
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         async with self._init_lock:
             self._ensure_redis()
@@ -137,8 +137,8 @@ class RedisBackend:
                 for script_name, script_content in iter_missing_scripts(self._script_shas):
                     try:
                         sha = await redis_client.script_load(script_content)
-                    except RedisError as exc:
-                        raise_redis_backend_error(exc)
+                    except (RedisError, RedisClusterException) as exc:
+                        raise_redis_backend_error(exc, operation="load Redis Lua scripts")
                     self._script_shas[script_name] = sha
             except BaseException as init_error:
                 # A partially loaded script cache belongs to this client. Drop
@@ -199,7 +199,7 @@ class RedisBackend:
         args: list[Any],
         config: RateLimitConfig,
     ) -> list[Any]:
-        from redis.exceptions import NoScriptError, RedisError
+        from redis.exceptions import NoScriptError, RedisClusterException, RedisError
 
         try:
             return cast(list[Any], await redis_client.evalsha(sha, len(keys), *keys, *args))
@@ -212,20 +212,22 @@ class RedisBackend:
                 ) from exc
             try:
                 return cast(list[Any], await redis_client.evalsha(new_sha, len(keys), *keys, *args))
-            except RedisError as retry_exc:
-                raise_redis_backend_error(retry_exc)
-        except RedisError as exc:
-            raise_redis_backend_error(exc)
+            except (RedisError, RedisClusterException) as retry_exc:
+                raise_redis_backend_error(
+                    retry_exc, operation="retry Redis EVALSHA after script reload"
+                )
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="execute Redis EVALSHA")
 
     async def _reload_scripts(self, redis_client: RedisProtocol) -> None:
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         self._script_shas.clear()
         for script_name, script_content in iter_missing_scripts(self._script_shas):
             try:
                 sha = await redis_client.script_load(script_content)
-            except RedisError as exc:
-                raise_redis_backend_error(exc)
+            except (RedisError, RedisClusterException) as exc:
+                raise_redis_backend_error(exc, operation="reload Redis Lua scripts")
             self._script_shas[script_name] = sha
 
     async def reset(self, key: str) -> None:
@@ -238,12 +240,12 @@ class RedisBackend:
 
         full_key = self._apply_prefix(key)
         redis_client = cast("RedisProtocol", self._redis)
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         try:
             await redis_client.delete(full_key)
-        except RedisError as exc:
-            raise_redis_backend_error(exc)
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="reset Redis rate limit state")
 
     async def get_metrics(self, key: str) -> dict[str, Any]:
         """Get metrics for a specific key.
@@ -260,7 +262,7 @@ class RedisBackend:
 
         full_key = self._apply_prefix(key)
         redis_client = cast("RedisProtocol", self._redis)
-        from redis.exceptions import RedisError
+        from redis.exceptions import RedisClusterException, RedisError
 
         try:
             key_type = decode_key_type(await redis_client.type(full_key))
@@ -280,25 +282,30 @@ class RedisBackend:
                 if count > 0:
                     oldest = await redis_client.zrange(full_key, 0, 0, withscores=True)
                 return zset_metrics(full_key, count, oldest)
-        except RedisError as exc:
-            raise_redis_backend_error(exc)
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="read Redis rate limit metrics")
 
         return {"key": full_key, "storage_type": key_type}
 
     async def close(self) -> None:
-        """Close the Redis connection.
-
-        Safe no-op if the client doesn't have a close method.
-        """
+        """Close the owned Redis client and translate Redis shutdown errors."""
         if not self._owns_client:
             return
         redis_client = self._redis
         self._redis = None
         self._script_shas.clear()
-        if redis_client is not None and hasattr(redis_client, "aclose"):
-            await redis_client.aclose()
-        elif redis_client is not None and hasattr(redis_client, "close"):
-            await redis_client.close()
+        if redis_client is None:
+            return
+
+        from redis.exceptions import RedisClusterException, RedisError
+
+        try:
+            if hasattr(redis_client, "aclose"):
+                await redis_client.aclose()
+            elif hasattr(redis_client, "close"):
+                await redis_client.close()
+        except (RedisError, RedisClusterException) as exc:
+            raise_redis_backend_error(exc, operation="close Redis client")
 
 
 # Protocol for Redis client methods used by this backend
