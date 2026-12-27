@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable
 from typing import Literal
 
+from rate_limit_patterns.exceptions import RateLimitBackendUnavailableError
 from rate_limit_patterns.models import AlgorithmType, RateLimitEvent, RateLimitResult
 
 FailureMode = Literal["fail_closed", "fail_open"]
@@ -23,7 +24,7 @@ def emit_rate_limit_event(
     backend_type: str,
     latency_ms: float,
 ) -> None:
-    """Invoke the observability hook, honoring the configured failure policy."""
+    """Invoke the hook for a check event, honoring the configured failure policy."""
     if hook is None:
         return
     event = RateLimitEvent(
@@ -34,10 +35,48 @@ def emit_rate_limit_event(
         backend_type=backend_type,
         latency_ms=latency_ms,
     )
+    _deliver_event(hook, event, failure_policy)
+
+
+def emit_backend_unavailable_event(
+    hook: Callable[[RateLimitEvent], None] | None,
+    *,
+    algorithm: AlgorithmType,
+    backend_type: str,
+    latency_ms: float,
+    failure_mode: FailureMode,
+    error: RateLimitBackendUnavailableError,
+) -> None:
+    """Invoke the hook for an outage event; hook failures are logged and ignored."""
+    if hook is None:
+        return
+    event = RateLimitEvent(
+        algorithm=algorithm,
+        allowed=failure_mode == "fail_open",
+        remaining=0,
+        retry_after=None,
+        backend_type=backend_type,
+        latency_ms=latency_ms,
+        kind="backend_unavailable",
+        failure_mode=failure_mode,
+        exception_type=type(error).__name__,
+    )
+    _deliver_event(hook, event, "log")
+
+
+def _deliver_event(
+    hook: Callable[[RateLimitEvent], None],
+    event: RateLimitEvent,
+    failure_policy: EventHookFailure,
+) -> None:
+    """Deliver an event, applying the configured callback failure policy."""
     if failure_policy == "raise":
         hook(event)
         return
     try:
         hook(event)
     except Exception:
-        logger.exception("Rate limit event hook failed")
+        if event.kind == "backend_unavailable":
+            logger.error("Rate limit event hook failed during backend outage")
+        else:
+            logger.exception("Rate limit event hook failed")
