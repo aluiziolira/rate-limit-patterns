@@ -36,6 +36,9 @@ await backend.initialize()
 await backend.close()
 ```
 
+`RedisBackend.close()` closes clients created from a URL. If you inject a
+client, manage its shutdown yourself.
+
 ## Redis Cluster Key Hashing
 
 Sliding Window Log uses two Redis keys: the window zset (`<key>`) and a sequence
@@ -78,6 +81,9 @@ backend.initialize()
 # use backend ...
 backend.close()
 ```
+
+`SyncRedisBackend.close()` delegates to the supplied client's `close()` method
+when present.
 
 ## RateLimitConfig
 
@@ -183,32 +189,121 @@ to IETF-style `RateLimit-*` headers or emit both.
 
 ## Failure Policy (Integrations)
 
-`RateLimitMiddleware` and `RateLimitDependency` accept a `failure_mode` setting
-to control behavior when the backend is unavailable:
+The failure policy applies when an integration's backend check raises
+`RateLimitBackendUnavailableError`.
 
-- `fail_closed`: return 503 (middleware) or raise HTTPException (FastAPI).
-- `fail_open`: allow the request without rate-limit headers.
+- `fail_closed` (default) returns HTTP 503 in ASGI middleware or raises an
+  `HTTPException` with status 503 in the FastAPI dependency.
+- `fail_open` lets the request proceed without adding rate-limit headers.
+  The FastAPI dependency returns an allowed `RateLimitResult` with
+  `remaining` set to the configured limit. Redis did not report that capacity.
 
-The policy is triggered only on `RateLimitBackendUnavailableError`, reserved
-for genuine Redis connection/timeout failures. Authentication, authorization,
-Lua script, and Redis response errors (`WRONGTYPE`, `CROSSSLOT`, generic
-`RedisError`) map to backend configuration errors and never trigger `fail_open`.
+`RateLimitBackendConfigurationError` propagates to the application in both
+modes. See the [Error Model](#error-model) for how the Redis backends classify
+authentication, authorization, response, connectivity, and capacity failures.
+Direct backend calls raise exceptions for the caller to handle. Shutdown
+errors can also propagate from an explicit `close()` call; the integration
+failure policy applies to request checks, not shutdown.
 
 ## Observability Hook
 
-`RateLimitMiddleware` and `RateLimitDependency` accept an `event_hook` callback
-that receives a `RateLimitEvent` for every check (allowed or denied). The hook
-is synchronous and is called after the backend responds. Control failures with
-`event_hook_failure`:
+`RateLimitMiddleware` and `RateLimitDependency` accept a synchronous
+`event_hook` that receives a `RateLimitEvent` after an allowed or denied
+backend result (`kind="check"`). If a check raises
+`RateLimitBackendUnavailableError`, the integrations emit a distinct
+`backend_unavailable` event before applying `failure_mode`. Use the
+unavailable outcome to measure bypasses and outage responses separately from
+quota decisions. Configuration errors propagate without emitting an outage
+event.
 
-- `raise`: propagate the exception (current default).
-- `log`: log the exception and continue (recommended in production if hooks are not guaranteed safe).
+`RateLimitEvent` fields for the two event kinds:
+
+| Field | `check` | `backend_unavailable` |
+| --- | --- | --- |
+| `kind` | `"check"` | `"backend_unavailable"` |
+| `allowed` | Backend decision | `failure_mode == "fail_open"` |
+| `remaining` | Backend capacity | `0` placeholder for unknown capacity |
+| `retry_after` | Backend guidance when denied | `None` |
+| `latency_ms` | Elapsed backend-call time | Elapsed failed-call time |
+| `failure_mode` | `None` | Configured failure mode |
+| `exception_type` | `None` | Class name of the library exception caught by the integration |
+
+`kind`, `failure_mode`, and `exception_type` are keyword-only fields with
+defaults, so existing positional construction of `RateLimitEvent` is
+unchanged. Hooks that serialize the dataclass see three additional keys.
+Consumers that count quota decisions should filter on `kind == "check"`.
+
+For a `fail_open` FastAPI outage, the dependency result supplied to the
+endpoint has `remaining` set to the configured limit, while the outage event
+uses `remaining=0` as the unknown-capacity placeholder.
+
+`event_hook_failure` controls callback failures for ordinary `check` events.
+The default `raise` propagates the callback exception. `log` records it and
+continues. For `backend_unavailable` events, ordinary callback exceptions
+always produce a fixed error log without a traceback, and the integration
+continues with the configured failure mode. Configure `event_hook` to receive
+outage events. Configuration errors propagate without emitting an outage
+event.
 
 ## Error Model
 
-- `RateLimitExceeded`: raised by the `rate_limit` decorator when denied
-- `RateLimitBackendUnavailableError`: genuine Redis connection or timeout failures only
-- `RateLimitBackendConfigurationError`: invalid configuration or Redis authentication, Lua script, and response errors (`WRONGTYPE`, `CROSSSLOT`, generic `RedisError`)
-- `ValueError`: invalid `RateLimitConfig` values
+- `RateLimitExceeded` is raised by the `rate_limit` decorator when a check
+  denies the request.
+- `RateLimitBackendConfigurationError` and `RateLimitBackendUnavailableError`
+  are sibling subclasses of `RateLimitBackendError`. A caller can catch the
+  base class to handle either.
+- `ValueError` is raised for invalid `RateLimitConfig` limits or periods.
 
-Backend errors preserve the Redis exception as `__cause__` without exposing its details in the message.
+The following rules apply to Redis client failures translated by
+`RedisBackend` and `SyncRedisBackend`. Recognized configuration failures
+take precedence over the generic connection and response rules, including
+when the client wraps the original failure. Connection saturation is
+classified as configuration for failure-policy purposes, even when valid
+settings are exhausted under load; it is distinct from Redis OOM, loading,
+and other availability failures.
+
+| Redis failure | Backend exception |
+| --- | --- |
+| Authentication failures (`AuthenticationError`, `AuthenticationWrongNumberOfArgsError`) and authorization failures (`AuthorizationError`, `NoPermissionError`) | `RateLimitBackendConfigurationError` |
+| Invalid Redis client data (`DataError`), cross-slot requests (`ClusterCrossSlotError` or a `CROSSSLOT` reply), incompatible key types (`WRONGTYPE`), and recognized Lua compilation or execution errors | `RateLimitBackendConfigurationError` |
+| Recognized client configuration failures, such as an invalid RESP protocol, a missing TLS CA or client certificate file, an invalid SSL requirements flag, or a TLS certificate verification, hostname verification, or client certificate rejection | `RateLimitBackendConfigurationError` |
+| The server reply `max number of clients reached` and recognized local connection pool exhaustion (`MaxConnectionsError` or `ConnectionError` with `Too many connections` or `No connection available.`) | `RateLimitBackendConfigurationError` (for failure-policy purposes) |
+| Remaining Redis `ConnectionError` and `TimeoutError` instances, including `BusyLoadingError` while Redis is loading | `RateLimitBackendUnavailableError` |
+| `ReadOnlyError`, `ClusterError` (including `ClusterDownError` and `MasterDownError`), `TryAgainError`, `OutOfMemoryError`, `AskError` (including `MovedError`), and `BUSY`, `MISCONF`, or `NOREPLICAS` replies | `RateLimitBackendUnavailableError` |
+| A second `NoScriptError` from the same check's `EVALSHA` retry | `RateLimitBackendUnavailableError` |
+| `SlotNotCoveredError` | `RateLimitBackendUnavailableError` |
+| Other `RedisClusterException` instances without a direct explicit Redis `ConnectionError` or `TimeoutError` cause | `RateLimitBackendConfigurationError` |
+| Remaining `RedisError` instances, including unrecognized `ResponseError` replies | `RateLimitBackendUnavailableError` |
+
+An uncovered Redis Cluster slot or exhaustion of cluster command retries
+raises `RateLimitBackendUnavailableError`. Other Redis Cluster client
+exceptions raise `RateLimitBackendConfigurationError`, unless the client
+explicitly chains a Redis connection or timeout error as its direct cause.
+In that case, the wrapped error determines the classification using the rules
+above; implicit exception context on a cluster exception is not inspected.
+
+On the first `NoScriptError` from `EVALSHA`, the backend reloads its Lua
+scripts and retries `EVALSHA` once. If the retry also returns `NOSCRIPT`, the
+backend raises `RateLimitBackendUnavailableError` and the configured failure
+policy applies. Other reload or retry errors follow the classification above.
+Backend validation can also raise `RateLimitBackendConfigurationError`
+directly, for example when an algorithm is unsupported or a key required to
+have a Redis Cluster hash tag lacks one.
+
+Translated failures use a fixed public message in the form
+`Failed to <operation>. <reason>`, preserve the original outer Redis exception
+as `__cause__`, and omit client exception details from the public message.
+The classifier also applies when `close()` delegates to a Redis client's
+close method and that method raises a Redis client exception covered above.
+`RedisBackend.close()` closes clients created from a URL; injected clients
+remain caller-owned. `SyncRedisBackend.close()` delegates to the supplied
+client's `close()` method when present. Shutdown errors propagate to the
+caller after translation.
+
+If shutdown also fails during failed initialization cleanup, the
+initialization error is raised with a cleanup note. The sanitization guarantee
+is limited to translated public messages and the new telemetry paths; chained
+tracebacks, unrelated secondary cleanup exceptions, and application logging
+can still expose original exception details. Client construction performed
+before injection is outside the backend error model. Unrelated Python
+exceptions can still propagate from backend calls.
