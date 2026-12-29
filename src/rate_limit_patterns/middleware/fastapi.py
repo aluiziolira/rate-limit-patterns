@@ -11,6 +11,7 @@ from rate_limit_patterns.exceptions import RateLimitBackendUnavailableError
 from rate_limit_patterns.middleware._shared import (
     EventHookFailure,
     FailureMode,
+    emit_backend_unavailable_event,
     emit_rate_limit_event,
 )
 from rate_limit_patterns.middleware.headers import HeaderStyle, build_rate_limit_headers
@@ -58,7 +59,15 @@ class RateLimitDependency:
         start = time.perf_counter()
         try:
             result = await self._backend.check_and_increment(key, self._config)
-        except RateLimitBackendUnavailableError:
+        except RateLimitBackendUnavailableError as exc:
+            emit_backend_unavailable_event(
+                self._event_hook,
+                algorithm=self._config.algorithm,
+                backend_type=type(self._backend).__name__,
+                latency_ms=(time.perf_counter() - start) * 1000,
+                failure_mode=self._failure_mode,
+                error=exc,
+            )
             if self._failure_mode == "fail_open":
                 return RateLimitResult(
                     allowed=True,

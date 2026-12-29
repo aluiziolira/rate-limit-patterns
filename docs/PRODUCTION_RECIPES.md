@@ -39,17 +39,31 @@ Common patterns combine multiple limits for defense-in-depth:
 
 ## Redis Outage Playbook
 
-Choose failure modes based on endpoint criticality:
+Choose a failure mode for each endpoint based on what happens if Redis
+cannot enforce its rate limit.
 
-- **Auth / security**: `fail_closed` (deny when Redis is down).
-- **Read-only / public**: `fail_open` (serve traffic to avoid outages).
-- **Background jobs**: `fail_open` with backpressure or job queue limits.
+- **Authentication and security-sensitive endpoints** use `fail_closed` to
+  return HTTP 503 when the rate-limit backend is unavailable.
+- **Public or read-only endpoints** can use `fail_open` when the service
+  can absorb traffic without the Redis limit or an independent upstream
+  limit protects the endpoint. Use `fail_closed` when those requests
+  still need a rate limit to protect capacity or prevent abuse.
+- **Background job submission endpoints** can use `fail_open` when the
+  queue enforces its own limits or backpressure.
+
+Recognized Redis authentication, authorization, and configuration errors
+propagate in both modes. See the [API Error Model](API.md#error-model)
+for classification, including connection capacity saturation, which
+follows the configured failure mode.
 
 **Telemetry to capture**
 
-- Backend availability errors (`RateLimitBackendUnavailableError`).
+- Backend-unavailable events by configured failure mode (configure
+  `event_hook` to receive them). Alert on sustained bypasses in `fail_open`
+  and HTTP 503s in `fail_closed`.
+- Backend configuration errors, including credential and ACL failures.
 - Rate-limit denials (HTTP 429) and retry-after distribution.
-- Event hook failures (if `event_hook` is enabled).
+- Event hook failures when `event_hook` is enabled.
 
 ## Redis Operations Defaults
 

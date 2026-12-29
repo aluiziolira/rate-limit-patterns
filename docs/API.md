@@ -207,13 +207,42 @@ failure policy applies to request checks, not shutdown.
 
 ## Observability Hook
 
-`RateLimitMiddleware` and `RateLimitDependency` accept an `event_hook` callback
-that receives a `RateLimitEvent` for every check (allowed or denied). The hook
-is synchronous and is called after the backend responds. Control failures with
-`event_hook_failure`:
+`RateLimitMiddleware` and `RateLimitDependency` accept a synchronous
+`event_hook` that receives a `RateLimitEvent` after an allowed or denied
+backend result (`kind="check"`). If a check raises
+`RateLimitBackendUnavailableError`, the integrations emit a distinct
+`backend_unavailable` event before applying `failure_mode`. Use the
+unavailable outcome to measure bypasses and outage responses separately from
+quota decisions. Configuration errors propagate without emitting an outage
+event.
 
-- `raise`: propagate the exception (current default).
-- `log`: log the exception and continue (recommended in production if hooks are not guaranteed safe).
+`RateLimitEvent` fields for the two event kinds:
+
+| Field | `check` | `backend_unavailable` |
+| --- | --- | --- |
+| `kind` | `"check"` | `"backend_unavailable"` |
+| `allowed` | Backend decision | `failure_mode == "fail_open"` |
+| `remaining` | Backend capacity | `0` placeholder for unknown capacity |
+| `retry_after` | Backend guidance when denied | `None` |
+| `latency_ms` | Elapsed backend-call time | Elapsed failed-call time |
+| `failure_mode` | `None` | Configured failure mode |
+| `exception_type` | `None` | Class name of the library exception caught by the integration |
+
+`kind`, `failure_mode`, and `exception_type` are keyword-only fields with
+defaults, so existing positional construction of `RateLimitEvent` is
+unchanged. Hooks that serialize the dataclass see three additional keys.
+Consumers that count quota decisions should filter on `kind == "check"`.
+
+For a `fail_open` FastAPI outage, the dependency result supplied to the
+endpoint has `remaining` set to the configured limit, while the outage event
+uses `remaining=0` as the unknown-capacity placeholder.
+
+`event_hook_failure` controls callback failures for ordinary `check` events.
+The default `raise` propagates the callback exception. `log` records it and
+continues. For `backend_unavailable` events, callback exceptions are logged
+with the hook exception class name (without the exception message or
+traceback) and ignored so the configured failure mode continues. Configure
+`event_hook` to receive outage events.
 
 ## Error Model
 
@@ -268,8 +297,8 @@ propagate after translation.
 
 If shutdown also fails during failed initialization cleanup, the
 initialization error is raised with a cleanup note. The sanitization guarantee
-is limited to translated public messages; chained tracebacks, unrelated
-secondary cleanup exceptions, and application logging can still expose
-original exception details. Client construction performed before injection is
-outside the backend error model. Unrelated Python exceptions can still
-propagate from backend calls.
+is limited to translated public messages and outage telemetry paths; chained
+tracebacks, unrelated secondary cleanup exceptions, and application logging
+can still expose original exception details. Client construction performed
+before injection is outside the backend error model. Unrelated Python
+exceptions can still propagate from backend calls.
