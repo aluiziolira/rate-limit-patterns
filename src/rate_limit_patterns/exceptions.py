@@ -42,7 +42,7 @@ class RateLimitBackendError(Exception):
 
 
 class RateLimitBackendUnavailableError(RateLimitBackendError):
-    """Raised when a backend cannot be reached or times out."""
+    """Raised for connectivity, operational, and other classified availability failures."""
 
 
 class RateLimitBackendConfigurationError(RateLimitBackendError):
