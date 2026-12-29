@@ -217,3 +217,48 @@ def test_sync_local_rollback_does_not_double_credit(algorithm: str) -> None:
     ]
 
     assert [result.allowed for result in results] == [True, True, False, True]
+
+
+@pytest.mark.asyncio
+async def test_async_local_leaky_bucket_retains_queue_drain_time_after_capacity_reduction() -> None:
+    backend = LocalBackend()
+    wide_config = _config("leaky_bucket", limit=10, period=10, burst_size=10)
+    narrow_config = _config("leaky_bucket", limit=1, period=10, burst_size=1)
+
+    for _ in range(10):
+        result = await backend.check_and_increment("key", wide_config, now=1000.0)
+        assert result.allowed is True
+
+    rollback_denied = await backend.check_and_increment("key", narrow_config, now=900.0)
+    still_denied = await backend.check_and_increment("key", narrow_config, now=1010.0)
+    drained = await backend.check_and_increment("key", narrow_config, now=1100.0)
+
+    assert rollback_denied.allowed is False
+    assert rollback_denied.reset_at == pytest.approx(1100.0)
+    assert rollback_denied.retry_after == 200
+    assert still_denied.allowed is False
+    assert still_denied.reset_at == pytest.approx(1100.0)
+    assert still_denied.retry_after == 90
+    assert drained.allowed is True
+
+
+def test_sync_local_leaky_bucket_retains_queue_drain_time_after_capacity_reduction() -> None:
+    backend = SyncLocalBackend()
+    wide_config = _config("leaky_bucket", limit=10, period=10, burst_size=10)
+    narrow_config = _config("leaky_bucket", limit=1, period=10, burst_size=1)
+
+    for _ in range(10):
+        result = backend.check_and_increment("key", wide_config, now=1000.0)
+        assert result.allowed is True
+
+    rollback_denied = backend.check_and_increment("key", narrow_config, now=900.0)
+    still_denied = backend.check_and_increment("key", narrow_config, now=1010.0)
+    drained = backend.check_and_increment("key", narrow_config, now=1100.0)
+
+    assert rollback_denied.allowed is False
+    assert rollback_denied.reset_at == pytest.approx(1100.0)
+    assert rollback_denied.retry_after == 200
+    assert still_denied.allowed is False
+    assert still_denied.reset_at == pytest.approx(1100.0)
+    assert still_denied.retry_after == 90
+    assert drained.allowed is True

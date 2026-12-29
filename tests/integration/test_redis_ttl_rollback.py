@@ -197,3 +197,192 @@ async def test_sliding_window_redis_time_without_future_entry_keeps_base_ttl(
     finally:
         await backend.reset(key)
         await backend.reset(seq_key)
+
+
+@pytest.mark.asyncio
+async def test_leaky_bucket_redis_time_ttl_retains_queue_drain_and_rollback_gap(
+    backend: RedisBackend,
+    redis_client: AsyncRedis,
+) -> None:
+    wide_config = RateLimitConfig(
+        algorithm="leaky_bucket",
+        limit=10,
+        period=10,
+        burst_size=10,
+    )
+    narrow_config = RateLimitConfig(
+        algorithm="leaky_bucket",
+        limit=1,
+        period=10,
+        burst_size=1,
+    )
+    key = _unique_key("leaky:drain-rollback")
+    future = time.time() + FUTURE_GAP_SECONDS
+    try:
+        for _ in range(10):
+            allowed = await backend.check_and_increment(key, wide_config, now=future)
+            assert allowed.allowed is True
+
+        seeded_pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(seeded_pttl, 10.0)
+
+        denied = await backend.check_and_increment(key, narrow_config, now=None)
+        assert denied.allowed is False
+
+        pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(pttl, 100.0 + FUTURE_GAP_SECONDS, tolerance=3.0)
+    finally:
+        await backend.reset(key)
+
+
+@pytest.mark.asyncio
+async def test_leaky_bucket_injected_time_ttl_stays_at_base_when_policy_shrinks(
+    backend: RedisBackend,
+    redis_client: AsyncRedis,
+) -> None:
+    wide_config = RateLimitConfig(
+        algorithm="leaky_bucket",
+        limit=10,
+        period=10,
+        burst_size=10,
+    )
+    narrow_config = RateLimitConfig(
+        algorithm="leaky_bucket",
+        limit=1,
+        period=10,
+        burst_size=1,
+    )
+    key = _unique_key("leaky:drain-injected")
+    future = time.time() + FUTURE_GAP_SECONDS
+    try:
+        for _ in range(10):
+            allowed = await backend.check_and_increment(key, wide_config, now=future)
+            assert allowed.allowed is True
+
+        denied = await backend.check_and_increment(key, narrow_config, now=time.time())
+        assert denied.allowed is False
+
+        pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(pttl, 10.0)
+    finally:
+        await backend.reset(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["token_bucket", "leaky_bucket"])
+async def test_bucket_redis_time_preserves_existing_pttl_when_period_shortens(
+    backend: RedisBackend,
+    redis_client: AsyncRedis,
+    algorithm: str,
+) -> None:
+    long_config = RateLimitConfig(
+        algorithm=algorithm,  # type: ignore[arg-type]
+        limit=1,
+        period=60,
+        burst_size=1,
+    )
+    short_config = _bucket_config(algorithm)
+    key = _unique_key(f"bucket:preserve:{algorithm}")
+    try:
+        first = await backend.check_and_increment(key, long_config, now=None)
+        assert first.allowed is True
+        seeded_pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(seeded_pttl, 60.0)
+
+        denied = await backend.check_and_increment(key, short_config, now=None)
+        assert denied.allowed is False
+        pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(pttl, 60.0)
+    finally:
+        await backend.reset(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["token_bucket", "leaky_bucket"])
+async def test_bucket_injected_time_uses_base_ttl_when_period_shortens(
+    backend: RedisBackend,
+    redis_client: AsyncRedis,
+    algorithm: str,
+) -> None:
+    long_config = RateLimitConfig(
+        algorithm=algorithm,  # type: ignore[arg-type]
+        limit=1,
+        period=60,
+        burst_size=1,
+    )
+    short_config = _bucket_config(algorithm)
+    key = _unique_key(f"bucket:shorten-injected:{algorithm}")
+    try:
+        first = await backend.check_and_increment(key, long_config, now=time.time())
+        assert first.allowed is True
+        seeded_pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(seeded_pttl, 60.0)
+
+        denied = await backend.check_and_increment(key, short_config, now=time.time())
+        assert denied.allowed is False
+        pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        _assert_near_seconds(pttl, BASE_TTL_SECONDS)
+    finally:
+        await backend.reset(key)
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_redis_time_preserves_existing_pttl_independently(
+    backend: RedisBackend,
+    redis_client: AsyncRedis,
+) -> None:
+    long_config = RateLimitConfig(algorithm="sliding_window", limit=1, period=60)
+    short_config = _sliding_config(limit=1)
+    key = _unique_key("sliding:preserve")
+    seq_key = f"{key}:seq"
+    full_key = f"{backend.key_prefix}{key}"
+    full_seq_key = f"{backend.key_prefix}{seq_key}"
+    try:
+        first = await backend.check_and_increment(key, long_config, now=None)
+        assert first.allowed is True
+
+        denied = await backend.check_and_increment(key, short_config, now=None)
+        assert denied.allowed is False
+        window_pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        seq_pttl = await _pttl_ms(redis_client, backend.key_prefix, seq_key)
+        _assert_near_seconds(window_pttl, 60.0)
+        _assert_near_seconds(seq_pttl, 60.0)
+
+        await redis_client.expire(full_key, 120)
+        await redis_client.expire(full_seq_key, 30)
+        await backend.check_and_increment(key, short_config, now=None)
+        _assert_near_seconds(await _pttl_ms(redis_client, backend.key_prefix, key), 120.0)
+        _assert_near_seconds(await _pttl_ms(redis_client, backend.key_prefix, seq_key), 30.0)
+
+        await redis_client.expire(full_key, 30)
+        await redis_client.expire(full_seq_key, 150)
+        await backend.check_and_increment(key, short_config, now=None)
+        _assert_near_seconds(await _pttl_ms(redis_client, backend.key_prefix, key), 30.0)
+        _assert_near_seconds(await _pttl_ms(redis_client, backend.key_prefix, seq_key), 150.0)
+    finally:
+        await backend.reset(key)
+        await backend.reset(seq_key)
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_injected_time_uses_base_ttl_when_period_shortens(
+    backend: RedisBackend,
+    redis_client: AsyncRedis,
+) -> None:
+    long_config = RateLimitConfig(algorithm="sliding_window", limit=1, period=60)
+    short_config = _sliding_config(limit=1)
+    key = _unique_key("sliding:shorten-injected")
+    seq_key = f"{key}:seq"
+    try:
+        first = await backend.check_and_increment(key, long_config, now=time.time())
+        assert first.allowed is True
+
+        denied = await backend.check_and_increment(key, short_config, now=time.time())
+        assert denied.allowed is False
+        window_pttl = await _pttl_ms(redis_client, backend.key_prefix, key)
+        seq_pttl = await _pttl_ms(redis_client, backend.key_prefix, seq_key)
+        _assert_near_seconds(window_pttl, BASE_TTL_SECONDS)
+        _assert_near_seconds(seq_pttl, BASE_TTL_SECONDS)
+    finally:
+        await backend.reset(key)
+        await backend.reset(seq_key)
