@@ -14,6 +14,7 @@ from rate_limit_patterns.exceptions import RateLimitBackendUnavailableError
 from rate_limit_patterns.middleware._shared import (
     EventHookFailure,
     FailureMode,
+    emit_backend_unavailable_event,
     emit_rate_limit_event,
 )
 from rate_limit_patterns.middleware.headers import (
@@ -63,7 +64,9 @@ class RateLimitMiddleware:
             key_extractor: Callable that extracts a rate limit key from a request.
             failure_mode: Behavior when backend is unavailable.
             event_hook: Optional callback for observability events.
-            event_hook_failure: Behavior when event_hook raises.
+            event_hook_failure: Behavior when event_hook raises for ordinary
+                check events. Outage event hook failures are always logged and
+                the configured failure mode continues.
             header_style: Which rate-limit header style to emit.
         """
         self.app = app
@@ -95,7 +98,15 @@ class RateLimitMiddleware:
         start = time.perf_counter()
         try:
             result = await self.backend.check_and_increment(key, self.config)
-        except RateLimitBackendUnavailableError:
+        except RateLimitBackendUnavailableError as exc:
+            emit_backend_unavailable_event(
+                self._event_hook,
+                algorithm=self.config.algorithm,
+                backend_type=type(self.backend).__name__,
+                latency_ms=(time.perf_counter() - start) * 1000,
+                failure_mode=self.failure_mode,
+                error=exc,
+            )
             if self.failure_mode == "fail_open":
                 await self.app(scope, receive, send)
                 return

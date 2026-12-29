@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, Literal
 
 AlgorithmType = Literal["token_bucket", "sliding_window", "leaky_bucket"]
@@ -89,13 +89,27 @@ class RateLimitResult:
 class RateLimitEvent:
     """Observability event emitted by integrations.
 
+    The first six fields remain positional for compatibility. The keyword-only
+    fields distinguish quota decisions from backend outages and add outage
+    diagnostics.
+
     Attributes:
         algorithm: The algorithm used for the check.
-        allowed: Whether the request was allowed.
-        remaining: Remaining capacity reported by the backend.
-        retry_after: Retry-after seconds when denied.
+        allowed: Whether the request was allowed. For check events this is the
+            backend decision; for backend_unavailable events it is the
+            configured policy decision.
+        remaining: Remaining capacity reported by the backend. For
+            backend_unavailable events, 0 is a placeholder for unknown
+            capacity.
+        retry_after: Retry-after seconds when denied; None for outage events.
         backend_type: Backend class name (e.g., RedisBackend).
-        latency_ms: Backend check latency in milliseconds.
+        latency_ms: Elapsed backend-call time in milliseconds, including
+            attempts that raise.
+        kind: Event kind, either check or backend_unavailable.
+        failure_mode: Configured failure mode for outage events; None for
+            check events.
+        exception_type: Class name of the library exception caught by the
+            integration for outage events; None for check events.
     """
 
     algorithm: AlgorithmType
@@ -104,3 +118,6 @@ class RateLimitEvent:
     retry_after: int | None
     backend_type: str
     latency_ms: float
+    kind: Literal["check", "backend_unavailable"] = field(default="check", kw_only=True)
+    failure_mode: Literal["fail_closed", "fail_open"] | None = field(default=None, kw_only=True)
+    exception_type: str | None = field(default=None, kw_only=True)
