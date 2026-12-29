@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass
 
 from benchmarks.formatter import BenchmarkFormatter
-from benchmarks.runner import BenchmarkRunner
+from benchmarks.runner import BenchmarkRunner, run_worker_pool
 from rate_limit_patterns.backend.redis import RedisBackend
 from rate_limit_patterns.models import AlgorithmType, RateLimitConfig
 
@@ -42,30 +43,18 @@ async def _run_instance(
     config: RateLimitConfig,
     requests: int,
 ) -> int:
-    queue: asyncio.Queue[None] = asyncio.Queue()
-    for _ in range(requests):
-        queue.put_nowait(None)
     allowed = 0
-    counter_lock = asyncio.Lock()
 
-    async def worker() -> None:
+    async def check(_: int) -> None:
         nonlocal allowed
-        while True:
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            result = await backend.check_and_increment(key, config)
-            if result.allowed:
-                async with counter_lock:
-                    allowed += 1
-            queue.task_done()
+        result = await backend.check_and_increment(key, config)
+        if result.allowed:
+            allowed += 1
 
-    workers = [asyncio.create_task(worker()) for _ in range(min(requests, 50))]
-    await queue.join()
-    for worker_task in workers:
-        worker_task.cancel()
-    await asyncio.gather(*workers, return_exceptions=True)
+    worker_count = min(requests, 50)
+    if worker_count <= 0:
+        return 0
+    await run_worker_pool(range(requests), check, max_workers=worker_count)
     return allowed
 
 
@@ -74,28 +63,33 @@ async def _benchmark_algorithm(
 ) -> MultiInstanceResult:
     backend1 = RedisBackend(url=redis_url, key_prefix="bench:")
     backend2 = RedisBackend(url=redis_url, key_prefix="bench:")
-
-    await backend1.initialize()
-    await backend2.initialize()
-
     key = f"multi:{algorithm}"
-    config = RateLimitConfig(
-        algorithm=algorithm,
-        limit=LIMIT,
-        period=PERIOD,
-        burst_size=LIMIT,
-    )
 
-    try:
-        accepted1, accepted2 = await asyncio.gather(
-            _run_instance(backend1, key, config, REQUESTS_PER_INSTANCE),
-            _run_instance(backend2, key, config, REQUESTS_PER_INSTANCE),
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(backend2.close)
+        stack.push_async_callback(backend1.close)
+        await backend1.initialize()
+        await backend2.initialize()
+        stack.push_async_callback(backend1.reset, key)
+
+        config = RateLimitConfig(
+            algorithm=algorithm,
+            limit=LIMIT,
+            period=PERIOD,
+            burst_size=LIMIT,
         )
-        total_accepted = accepted1 + accepted2
-    finally:
-        await backend1.reset(key)
-        await backend1.close()
-        await backend2.close()
+        accepted = [0, 0]
+
+        async def run_instance(item: tuple[int, RedisBackend]) -> None:
+            index, backend = item
+            accepted[index] = await _run_instance(backend, key, config, REQUESTS_PER_INSTANCE)
+
+        await run_worker_pool(
+            ((0, backend1), (1, backend2)),
+            run_instance,
+            max_workers=2,
+        )
+        total_accepted = accepted[0] + accepted[1]
 
     within_tolerance = total_accepted <= LIMIT + TOLERANCE
     return MultiInstanceResult(

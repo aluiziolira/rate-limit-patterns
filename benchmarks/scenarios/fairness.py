@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict, dataclass
 
 from benchmarks.formatter import BenchmarkFormatter
-from benchmarks.runner import BenchmarkRunner
+from benchmarks.runner import BenchmarkRunner, run_worker_pool
 from rate_limit_patterns.backend.local import LocalBackend
 from rate_limit_patterns.models import AlgorithmType, RateLimitConfig
 
@@ -37,33 +37,22 @@ class FairnessResult:
 
 async def _benchmark_algorithm(algorithm: AlgorithmType) -> FairnessResult:
     backend = LocalBackend()
-    config = RateLimitConfig(algorithm=algorithm, limit=100, period=60, burst_size=100)
+    try:
+        config = RateLimitConfig(algorithm=algorithm, limit=100, period=60, burst_size=100)
+        per_user_accepted = [0 for _ in range(USER_COUNT)]
+        user_indices = (
+            user_index for user_index in range(USER_COUNT) for _ in range(REQUESTS_PER_USER)
+        )
 
-    per_user_accepted = [0 for _ in range(USER_COUNT)]
-    counter_lock = asyncio.Lock()
-    queue: asyncio.Queue[int] = asyncio.Queue()
-    for user_index in range(USER_COUNT):
-        for _ in range(REQUESTS_PER_USER):
-            queue.put_nowait(user_index)
-
-    async def worker() -> None:
-        while True:
-            try:
-                user_index = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
+        async def check(user_index: int) -> None:
             result = await backend.check_and_increment(SHARED_KEY, config)
             if result.allowed:
-                async with counter_lock:
-                    per_user_accepted[user_index] += 1
-            queue.task_done()
+                per_user_accepted[user_index] += 1
 
-    worker_count = min(CONCURRENCY, USER_COUNT * REQUESTS_PER_USER)
-    workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
-    await queue.join()
-    for worker_task in workers:
-        worker_task.cancel()
-    await asyncio.gather(*workers, return_exceptions=True)
+        worker_count = min(CONCURRENCY, USER_COUNT * REQUESTS_PER_USER)
+        await run_worker_pool(user_indices, check, max_workers=worker_count)
+    finally:
+        await backend.close()
 
     total_requests = USER_COUNT * REQUESTS_PER_USER
     total_accepted = sum(per_user_accepted)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import AsyncExitStack
 from dataclasses import asdict
 
 from benchmarks.formatter import BenchmarkFormatter
@@ -29,20 +30,23 @@ async def _benchmark_algorithm(
 ) -> list[LatencyResult]:
     results: list[LatencyResult] = []
     backend = RedisBackend(url=redis_url, key_prefix="bench:")
-    await backend.initialize()
-
-    config = RateLimitConfig(
-        algorithm=algorithm,
-        limit=LIMIT,
-        period=PERIOD,
-        burst_size=BURST_SIZE,
-    )
     key = f"redis-latency:{algorithm}"
 
-    async def call() -> None:
-        await backend.check_and_increment(key, config)
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(backend.close)
+        await backend.initialize()
+        stack.push_async_callback(backend.reset, key)
 
-    try:
+        config = RateLimitConfig(
+            algorithm=algorithm,
+            limit=LIMIT,
+            period=PERIOD,
+            burst_size=BURST_SIZE,
+        )
+
+        async def call() -> None:
+            await backend.check_and_increment(key, config)
+
         for concurrency in CONCURRENCY_LEVELS:
             for _ in range(WARMUP_CALLS):
                 await call()
@@ -53,9 +57,6 @@ async def _benchmark_algorithm(
                 algorithm=algorithm,
             )
             results.append(result)
-    finally:
-        await backend.reset(key)
-        await backend.close()
 
     return results
 

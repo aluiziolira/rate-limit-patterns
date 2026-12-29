@@ -28,28 +28,31 @@ async def _benchmark_algorithm(
 
     for concurrency in CONCURRENCY_LEVELS:
         backend = LocalBackend()
-        config = RateLimitConfig(
-            algorithm=algorithm,
-            limit=1000,
-            period=60,
-            burst_size=2000,
-        )
-        counter = itertools.count()
+        try:
+            config = RateLimitConfig(
+                algorithm=algorithm,
+                limit=1000,
+                period=60,
+                burst_size=2000,
+            )
+            counter = itertools.count()
 
-        async def call() -> None:
-            key = f"bench:latency:{algorithm}:{next(counter)}"
-            await backend.check_and_increment(key, config)
+            async def call() -> None:
+                key = f"bench:latency:{algorithm}:{next(counter)}"
+                await backend.check_and_increment(key, config)
 
-        for _ in range(WARMUP_CALLS):
-            await call()
+            for _ in range(WARMUP_CALLS):
+                await call()
 
-        result = await runner.run_latency_benchmark(
-            call,
-            iterations=concurrency,
-            concurrency=concurrency,
-            algorithm=algorithm,
-        )
-        results.append(result)
+            result = await runner.run_latency_benchmark(
+                call,
+                iterations=concurrency,
+                concurrency=concurrency,
+                algorithm=algorithm,
+            )
+            results.append(result)
+        finally:
+            await backend.close()
 
     return results
 
