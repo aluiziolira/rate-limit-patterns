@@ -55,8 +55,13 @@ if use_redis_time then
     if rollback_gap > 0 then
         ttl = ttl + math.ceil(rollback_gap)
     end
+    local existing_pttl = redis.call('PTTL', key)
+    if existing_pttl <= 0 or (ttl * 1000) > existing_pttl then
+        redis.call('EXPIRE', key, ttl)
+    end
+else
+    redis.call('EXPIRE', key, ttl)
 end
-redis.call('EXPIRE', key, ttl)
 
 -- Return: allowed, remaining, retry_after, reset_at
 local remaining = math.floor(tokens)

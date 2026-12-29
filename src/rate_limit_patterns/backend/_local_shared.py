@@ -134,7 +134,7 @@ class LocalStateCore:
         now_mono: float,
         existing_deadline: float | None,
     ) -> float:
-        ttl = self._ttl_for(config)
+        ttl = self._ttl_for(config, state)
         expires_at = now_mono + ttl
         anchor = self._latest_anchor(config, state)
         if anchor is not None:
@@ -155,11 +155,15 @@ class LocalStateCore:
         return None if anchor is None else float(anchor)
 
     @staticmethod
-    def _ttl_for(config: RateLimitConfig) -> float:
+    def _ttl_for(config: RateLimitConfig, state: dict[str, Any] | None = None) -> float:
         if config.algorithm == "sliding_window":
             ttl = float(config.period)
         else:
-            capacity = config.burst_size if config.burst_size is not None else config.limit
+            capacity = float(config.burst_size if config.burst_size is not None else config.limit)
+            if config.algorithm == "leaky_bucket" and state is not None:
+                queue_size = state.get("queue_size")
+                if queue_size is not None:
+                    capacity = max(capacity, float(queue_size))
             rate = config.tokens_per_second
             ttl = capacity / rate if rate > 0 else 1.0
         return max(1.0, ttl)

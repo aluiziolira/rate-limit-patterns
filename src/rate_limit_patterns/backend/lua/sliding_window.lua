@@ -57,9 +57,18 @@ if use_redis_time then
             ttl = required_ttl
         end
     end
+    local existing_key_pttl = redis.call('PTTL', key)
+    if existing_key_pttl <= 0 or (ttl * 1000) > existing_key_pttl then
+        redis.call('EXPIRE', key, ttl)
+    end
+    local existing_seq_pttl = redis.call('PTTL', seq_key)
+    if existing_seq_pttl <= 0 or (ttl * 1000) > existing_seq_pttl then
+        redis.call('EXPIRE', seq_key, ttl)
+    end
+else
+    redis.call('EXPIRE', key, ttl)
+    redis.call('EXPIRE', seq_key, ttl)
 end
-redis.call('EXPIRE', key, ttl)
-redis.call('EXPIRE', seq_key, ttl)
 
 local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
 if oldest[2] ~= nil then

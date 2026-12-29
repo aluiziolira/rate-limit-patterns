@@ -60,7 +60,11 @@ redis.call('HMSET', key, 'queue_size', new_queue_size, 'last_leak', effective_ti
 
 local ttl = 1
 if leak_rate > 0 then
-    ttl = math.ceil(capacity / leak_rate)
+    local ttl_capacity = capacity
+    if use_redis_time then
+        ttl_capacity = math.max(capacity, new_queue_size)
+    end
+    ttl = math.ceil(ttl_capacity / leak_rate)
     if ttl < 1 then
         ttl = 1
     end
@@ -70,8 +74,13 @@ if use_redis_time then
     if rollback_gap > 0 then
         ttl = ttl + math.ceil(rollback_gap)
     end
+    local existing_pttl = redis.call('PTTL', key)
+    if existing_pttl <= 0 or (ttl * 1000) > existing_pttl then
+        redis.call('EXPIRE', key, ttl)
+    end
+else
+    redis.call('EXPIRE', key, ttl)
 end
-redis.call('EXPIRE', key, ttl)
 
 local reset_at = effective_time
 if leak_rate > 0 then
