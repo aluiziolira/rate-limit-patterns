@@ -9,13 +9,13 @@
 
 ![Live benchmark run: in-process latency, Redis Lua latency, and shared-quota correctness](docs/assets/benchmark-proof.gif)
 
-*Demo recording via [VHS](https://github.com/charmbracelet/vhs) ([`demo/benchmark-proof.tape`](demo/benchmark-proof.tape)). The GIF is historical for its original recording commit and environment — regenerate it with `make demo-gif` when `vhs` and Docker are installed (plus a Python environment with the project installed), and use the reproducible commands below for current measurements.*
+*Demo recording via [VHS](https://github.com/charmbracelet/vhs) ([`demo/benchmark-proof.tape`](demo/benchmark-proof.tape)). The GIF is historical for its original recording commit and environment — regenerate it with `make demo-gif` when `vhs`, Docker, and an installed `.venv` are available, and use the reproducible commands below for current measurements.*
 
 This library provides token bucket, leaky bucket, and sliding window log algorithms with an in-process backend and a Redis Lua-backed atomic path for shared quotas.
 
 ### Core Strategies
 *   **Token Bucket**: Burst-friendly average rate enforcement with `O(1)` state (ideal for public APIs).
-*   **Leaky Bucket**: Admission control that models a draining bucket, rejecting bursts above capacity at a steady rate without queuing requests for later execution (useful for protecting downstream services).
+*   **Leaky Bucket**: Admission control that models a bucket draining at a steady rate and rejects requests that would exceed capacity, without queuing them (useful for protecting downstream services).
 *   **Sliding Window Log**: Exact rolling-window enforcement with `O(N)` state (ideal for strict security audits).
 
 ---
@@ -73,18 +73,20 @@ We expose the cost of precision. The **Sliding Window Log** keeps an exact rolli
 
 ### Installation
 
+This package is not published on PyPI yet. Install directly from GitHub:
+
 ```bash
 # Local backend only (no extras)
-pip install rate-limit-patterns
+pip install "git+https://github.com/aluiziolira/rate-limit-patterns.git"
 
 # Redis backend
-pip install "rate-limit-patterns[redis]"
+pip install "rate-limit-patterns[redis] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"
 
 # Starlette/ASGI middleware
-pip install "rate-limit-patterns[asgi]"
+pip install "rate-limit-patterns[asgi] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"
 
 # FastAPI dependency
-pip install "rate-limit-patterns[fastapi]"
+pip install "rate-limit-patterns[fastapi] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"
 ```
 
 ### Minimal Local Example
@@ -111,7 +113,7 @@ if __name__ == "__main__":
 
 ### Usage (Redis Backend)
 
-Requires the Redis extra: `pip install "rate-limit-patterns[redis]"`.
+Requires the Redis extra: `pip install "rate-limit-patterns[redis] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"`.
 
 ```python
 import asyncio

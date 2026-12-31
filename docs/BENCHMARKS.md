@@ -100,4 +100,4 @@ All result artifacts are written to `benchmarks/results/`.
 make demo-gif
 ```
 
-Records [`demo/benchmark-proof.tape`](../demo/benchmark-proof.tape) with VHS and regenerates `docs/assets/benchmark-proof.gif`. Requires `vhs`, Docker, and a Python environment with the project installed (the tape activates `.venv` when present, otherwise uses the active Python). The GIF captures historical numbers for that recording; regenerate it when you need a current visual.
+Records [`demo/benchmark-proof.tape`](../demo/benchmark-proof.tape) with VHS and regenerates `docs/assets/benchmark-proof.gif`. Requires `vhs`, Docker, and an installed `.venv` (the tape runs `source .venv/bin/activate`). The GIF captures historical numbers for that recording; regenerate it when you need a current visual.
