@@ -12,13 +12,13 @@ All algorithms are implemented as "pure functions". They do not maintain interna
 
 ```python
 # Conceptual signature
-(allowed, new_state, metadata) = compute(current_state, configuration, current_time)
+(allowed, new_state, metadata) = compute(state, config, current_time)
 ```
 
 **System Benefits:**
 *   **Concurrency Safe**: Logic execution contains no side effects, eliminating race conditions at the algorithm level.
 *   **Storage Agnostic**: The simple `dict` state is easily serialized to Redis, Memcached, or local memory.
-*   **Monotonicity**: Time calculations proactively guard against clock skew and negative elapsed time using `max(0, elapsed)`.
+*   **Monotonicity**: Negative elapsed time is clamped to 0 and prior refill/leak anchors are retained (not re-anchored backward), so clock rollback cannot double-count intervals.
 
 ---
 

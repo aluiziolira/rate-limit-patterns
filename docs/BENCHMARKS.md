@@ -16,7 +16,7 @@ Reproduce measurements with the make targets below. Absolute latency and through
 | Algorithm | Design Goal | Complexity | Ideal Use Case |
 |-----------|-------------|------------|----------------|
 | **Token Bucket** | Throughput & burst tolerance | `O(1)` | Default for public APIs; controlled bursts with a long-term average. |
-| **Leaky Bucket** | Traffic shaping | `O(1)` | Smooth bursty inbound traffic to protect downstream systems. |
+| **Leaky Bucket** | Admission rate control | `O(1)` | Reject excess bursts above capacity without queuing to protect downstream systems. |
 | **Sliding Window Log** | Exact rolling-window quota | `O(N)` | Hard limits for security/billing where overages are unacceptable. |
 
 ### Optimization highlights
@@ -42,7 +42,7 @@ Runs `python -m benchmarks.scenarios.latency` across concurrency levels (100, 50
 
 ```bash
 make benchmark-redis-latency
-# or with docker-compose Redis:
+# or with docker-compose Redis (runs Redis latency and multi-instance):
 make benchmark-redis-docker
 ```
 
@@ -54,7 +54,7 @@ Measures Redis-backed `check_and_increment` latency across concurrency levels (1
 make benchmark-memory
 ```
 
-Uses `tracemalloc` while populating local-backend keys. Writes `benchmarks/results/memory_*.json` with peak allocation by key count and algorithm. Actual values come from that JSON artifact.
+Uses `tracemalloc` while populating local-backend keys at 1,000, 10,000, and 100,000 keys. Writes `benchmarks/results/memory_*.json` with peak allocation by key count and algorithm. Actual values come from that JSON artifact.
 
 ### Shared-quota consistency (Redis)
 
@@ -93,3 +93,11 @@ make benchmark-redis-docker
 ```
 
 All result artifacts are written to `benchmarks/results/`.
+
+## Demo recording
+
+```bash
+make demo-gif
+```
+
+Records [`demo/benchmark-proof.tape`](../demo/benchmark-proof.tape) with VHS and regenerates `docs/assets/benchmark-proof.gif`. Requires `vhs`, Docker, and a Python environment with the project installed (the tape activates `.venv` when present, otherwise uses the active Python). The GIF captures historical numbers for that recording; regenerate it when you need a current visual.
