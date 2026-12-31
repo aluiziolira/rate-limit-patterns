@@ -63,7 +63,7 @@ clean:
 	find . -type d -name ".ruff_cache" -exec rm -rf {} + 2>/dev/null || true
 	find . -type f -name "*.pyc" -delete 2>/dev/null || true
 	find . -type f -name ".coverage" -delete 2>/dev/null || true
-	rm -rf htmlcov/ .coverage
+	rm -rf htmlcov/
 	rm -f benchmarks/results/*.json
 
 benchmark: benchmark-local
