@@ -5,10 +5,12 @@ rate-limit results and headers.
 
 ## Installation Paths
 
-- Minimal (local backend only): `pip install rate-limit-patterns`
-- Redis backend: `pip install rate-limit-patterns[redis]`
-- ASGI middleware (Starlette): `pip install rate-limit-patterns[asgi]`
-- FastAPI dependency: `pip install rate-limit-patterns[fastapi]`
+This package is not published on PyPI yet. Install directly from GitHub:
+
+- Minimal (local backend only): `pip install "git+https://github.com/aluiziolira/rate-limit-patterns.git"`
+- Redis backend: `pip install "rate-limit-patterns[redis] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"`
+- ASGI middleware (Starlette): `pip install "rate-limit-patterns[asgi] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"`
+- FastAPI dependency: `pip install "rate-limit-patterns[fastapi] @ git+https://github.com/aluiziolira/rate-limit-patterns.git"`
 
 ## Public Entrypoints
 

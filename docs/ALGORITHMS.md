@@ -12,13 +12,13 @@ All algorithms are implemented as "pure functions". They do not maintain interna
 
 ```python
 # Conceptual signature
-(allowed, new_state, metadata) = compute(current_state, configuration, current_time)
+(allowed, new_state, metadata) = compute(state, config, current_time)
 ```
 
 **System Benefits:**
 *   **Concurrency Safe**: Logic execution contains no side effects, eliminating race conditions at the algorithm level.
 *   **Storage Agnostic**: The simple `dict` state is easily serialized to Redis, Memcached, or local memory.
-*   **Monotonicity**: Time calculations proactively guard against clock skew and negative elapsed time using `max(0, elapsed)`.
+*   **Monotonicity**: Negative elapsed time is clamped to 0, and token bucket and leaky bucket retain their prior refill/leak anchors (never re-anchoring backward), so clock rollback cannot double-count intervals. Sliding window log keeps no anchor timestamp; it only records timestamps within the window.
 
 ---
 
@@ -49,13 +49,13 @@ A high-precision algorithm that tracks the exact timestamp of every request with
 *   **Security Controls**: Login attempts, PIN verification, or abuse prevention where exact enforcement is critical.
 *   **Billing Quotas**: Hard limits where overages have financial consequences.
 
-### 3. Leaky Bucket ("The Shaper")
+### 3. Leaky Bucket ("Admission Control")
 
-Focuses on output stability rather than input acceptance. It simulates a queue that drains at a constant flow rate.
+Enforces a steady maximum admission rate by modeling a bucket that drains at a constant flow rate. Unlike a queuing shaper, requests that would push the bucket above capacity are rejected immediately rather than held for delayed execution.
 
-*   **Behavior**: **Smoothed**. Converts bursty input traffic into a steady, predictable output stream.
+*   **Behavior**: **Admission control**. Allows requests while the bucket has headroom and rejects excess bursts above capacity without queuing.
 *   **State**: `O(1)` constant size (Current "Water" Level + Last Leak Timestamp).
-*   **Mechanism**: Similar to Token Bucket but with inverted logic; requests add to the bucket, and time drains it "leaks" it out.
+*   **Mechanism**: Similar to Token Bucket but with inverted logic; accepted requests add to the bucket, and elapsed time drains ("leaks") it out.
 
 **Best For:**
 *   **Infrastructure Protection**: Guarding limited-concurrency resources (e.g., legacy databases, thread pools).
@@ -69,9 +69,9 @@ Focuses on output stability rather than input acceptance. It simulates a queue t
 | :-------------------- | :-------------------------- | :------------------------------- | :------------------------ |
 | **Complexity (Time)** | **O(1)** - Fast             | **O(N)** - Slower at high limits | **O(1)** - Fast           |
 | **Storage (Redis)**   | **Low** - Fixed ~50 bytes   | **High** - Grows with traffic    | **Low** - Fixed ~50 bytes |
-| **Burst Handling**    | Configurable (`burst_size`) | None (Hard Limit)                | None (Smooths Traffic)    |
+| **Burst Handling**    | Configurable (`burst_size`) | None (Hard Limit)                | Bounded (bucket capacity; excess rejected) |
 | **Precision**         | Interval-based Average      | Exact Rolling Window             | Interval-based Average    |
-| **Fairness**          | First-come, first-served    | Strict FIFO                      | Queued semantics          |
+| **Fairness**          | First-come, first-served    | Strict FIFO                      | First-come, first-served  |
 
 **Fairness note:** fairness characteristics are *observed* in benchmarks and depend on
 runtime scheduling and key distribution. They are not guaranteed unless explicitly
@@ -97,4 +97,4 @@ Select the algorithm that matches your **traffic shape requirements** rather tha
 
 ### Scenario 3: The Slow Database Worker
 **Recommendation**: `LeakyBucket`
-*   **Why**: Your worker can only handle 10 writes/sec. If 100 jobs arrive instantly, Leaky Bucket forces them to queue and process at 10/sec, preventing database lock contention.
+*   **Why**: Your worker can only handle 10 writes/sec. If 100 jobs arrive instantly, Leaky Bucket admits up to the bucket capacity and rejects the excess immediately (returning `retry_after`) instead of queuing them indefinitely, preventing database overload.

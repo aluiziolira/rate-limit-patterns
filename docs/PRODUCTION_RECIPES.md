@@ -86,6 +86,6 @@ introduced.
 
 - **Need burst tolerance?** Use **Token Bucket**.
 - **Need an exact rolling-window quota?** Use **Sliding Window Log** (note the O(N) memory cost).
-- **Need smooth output rate?** Use **Leaky Bucket**.
+- **Need a smoother rate of accepted requests?** Use **Leaky Bucket** admission control: it smooths the accepted request rate by rejecting excess bursts above capacity rather than queuing them.
 
 See `docs/ALGORITHMS.md` for full trade-offs and implementation details.
