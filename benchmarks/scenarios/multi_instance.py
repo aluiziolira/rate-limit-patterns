@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
+import uuid
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass
 
@@ -22,7 +24,6 @@ INSTANCE_COUNT = 2
 REQUESTS_PER_INSTANCE = 100
 LIMIT = 100
 PERIOD = 60
-TOLERANCE = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +35,7 @@ class MultiInstanceResult:
     requests_per_instance: int
     total_accepted: int
     limit: int
-    within_tolerance: bool
+    exact_match: bool
 
 
 async def _run_instance(
@@ -42,12 +43,13 @@ async def _run_instance(
     key: str,
     config: RateLimitConfig,
     requests: int,
+    now: float,
 ) -> int:
     allowed = 0
 
     async def check(_: int) -> None:
         nonlocal allowed
-        result = await backend.check_and_increment(key, config)
+        result = await backend.check_and_increment(key, config, now=now)
         if result.allowed:
             allowed += 1
 
@@ -58,11 +60,11 @@ async def _run_instance(
     return allowed
 
 
-async def _benchmark_algorithm(
-    algorithm: AlgorithmType, redis_url: str
-) -> MultiInstanceResult:
-    backend1 = RedisBackend(url=redis_url, key_prefix="bench:")
-    backend2 = RedisBackend(url=redis_url, key_prefix="bench:")
+async def _benchmark_algorithm(algorithm: AlgorithmType, redis_url: str) -> MultiInstanceResult:
+    # A fresh prefix keeps state left by an interrupted run out of the exact count.
+    key_prefix = f"bench:{uuid.uuid4().hex}:"
+    backend1 = RedisBackend(url=redis_url, key_prefix=key_prefix)
+    backend2 = RedisBackend(url=redis_url, key_prefix=key_prefix)
     key = f"multi:{algorithm}"
 
     async with AsyncExitStack() as stack:
@@ -79,10 +81,12 @@ async def _benchmark_algorithm(
             burst_size=LIMIT,
         )
         accepted = [0, 0]
+        # Freeze time so refill during a slow run cannot admit extra requests.
+        now = time.time()
 
         async def run_instance(item: tuple[int, RedisBackend]) -> None:
             index, backend = item
-            accepted[index] = await _run_instance(backend, key, config, REQUESTS_PER_INSTANCE)
+            accepted[index] = await _run_instance(backend, key, config, REQUESTS_PER_INSTANCE, now)
 
         await run_worker_pool(
             ((0, backend1), (1, backend2)),
@@ -91,14 +95,13 @@ async def _benchmark_algorithm(
         )
         total_accepted = accepted[0] + accepted[1]
 
-    within_tolerance = total_accepted <= LIMIT + TOLERANCE
     return MultiInstanceResult(
         algorithm=algorithm,
         instance_count=INSTANCE_COUNT,
         requests_per_instance=REQUESTS_PER_INSTANCE,
         total_accepted=total_accepted,
         limit=LIMIT,
-        within_tolerance=within_tolerance,
+        exact_match=total_accepted == LIMIT,
     )
 
 
@@ -110,16 +113,13 @@ async def main() -> None:
         return
 
     runner = BenchmarkRunner(warmup_iterations=0)
-    results = [
-        await _benchmark_algorithm(algorithm, redis_url) for algorithm in ALGORITHMS
-    ]
+    results = [await _benchmark_algorithm(algorithm, redis_url) for algorithm in ALGORITHMS]
 
     payload = {
         "scenario": "multi_instance",
         "config": {"limit": LIMIT, "period": PERIOD},
         "instance_count": INSTANCE_COUNT,
         "requests_per_instance": REQUESTS_PER_INSTANCE,
-        "tolerance": TOLERANCE,
         "results": [asdict(result) for result in results],
     }
     output_path = runner.write_json("multi_instance", payload)
@@ -131,6 +131,9 @@ async def main() -> None:
         formatted_output = formatter.format(output_path)
         if formatted_output:
             print("\n" + formatted_output)
+
+    if not all(result.exact_match for result in results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
