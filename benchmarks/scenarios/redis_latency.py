@@ -42,6 +42,8 @@ async def _benchmark_algorithm(
             limit=LIMIT,
             period=PERIOD,
             burst_size=BURST_SIZE,
+            # The 50,000 limit is deliberate: every measured call stays on the allowed path.
+            suppress_warnings=True,
         )
 
         async def call() -> None:

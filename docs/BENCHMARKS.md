@@ -36,7 +36,7 @@ Benchmarks are `asyncio`-driven. Latency is measured per `check_and_increment` c
 make benchmark-latency
 ```
 
-Runs `python -m benchmarks.scenarios.latency` across concurrency levels (100, 500, 1,000, 5,000). Writes `benchmarks/results/latency_*.json` and prints speed/stability/consistency/throughput classifications plus p50/p95/p99 by concurrency. Actual values come from that JSON artifact.
+Runs `python -m benchmarks.scenarios.latency` with 100, 500, 1,000, and 5,000 calls, each on a distinct key. Local checks never wait on I/O or a contended lock, so the calls run one after another; `concurrency` in the JSON is the configured worker count, not observed overlap. Writes `benchmarks/results/latency_*.json` and prints speed, stability, and consistency labels, measured throughput, and p50/p95/p99/max by call count. Summary stability and consistency come from the worst row. Actual values come from that JSON artifact.
 
 ### Redis latency (network + Lua)
 
@@ -46,7 +46,7 @@ make benchmark-redis-latency
 make benchmark-redis-docker
 ```
 
-Measures Redis-backed `check_and_increment` latency across concurrency levels (10, 50, 100, 250). Writes `benchmarks/results/redis_latency_*.json`. Actual values come from that JSON artifact.
+Measures Redis-backed `check_and_increment` latency with 10, 50, 100, and 250 concurrent calls on one shared key per algorithm. Each level issues one measured call per worker, so the tail percentiles come from small samples. The report shows the mean p50 instead of a speed label, because those thresholds are for in-process calls. Writes `benchmarks/results/redis_latency_*.json`. Actual values come from that JSON artifact.
 
 ### Memory (local state)
 
@@ -62,7 +62,7 @@ Uses `tracemalloc` while populating local-backend keys at 1,000, 10,000, and 100
 make benchmark-multi-instance
 ```
 
-Runs **two Redis clients in one Python process** against a shared global limit (default 100/60s, tolerance ±2). Writes `benchmarks/results/multi_instance_*.json` with accepted counts per algorithm. This checks Lua atomicity under concurrent callers; it does **not** show cross-host distributed deployment behavior. Actual counts come from that JSON artifact.
+Runs **two Redis clients in one Python process** against one shared key (100 calls each, limit 100/60s). Each algorithm must admit exactly 100 calls; any other count makes the command exit with status 1. All calls use one fixed timestamp, so refill during a slow run cannot change the expected count. Writes `benchmarks/results/multi_instance_*.json` with accepted counts and `exact_match` per algorithm. This checks Lua atomicity under concurrent callers; it does **not** show cross-host distributed deployment behavior. Actual counts come from that JSON artifact.
 
 ### Fairness (shared-key contention)
 

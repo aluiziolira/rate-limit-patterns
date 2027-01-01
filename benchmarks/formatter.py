@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,7 +53,9 @@ class TranslationThresholds:
 
 
 def translate_speed(p50_ms: float) -> str:
-    """Translate p50 latency to speed label.
+    """Translate in-process p50 latency to speed label.
+
+    The microsecond thresholds do not apply to network round-trips.
 
     Args:
         p50_ms: P50 latency in milliseconds
@@ -78,10 +81,11 @@ def translate_stability(p99_ms: float, p50_ms: float) -> str:
         p50_ms: P50 latency in milliseconds
 
     Returns:
-        Stability label: "Very Stable", "Stable", or "Occasional Spikes"
+        Stability label: "Very Stable", "Stable", or "Occasional Spikes";
+        "Unavailable" when p50 is not positive
     """
     if p50_ms <= 0:
-        return "Very Stable"
+        return "Unavailable"
     ratio = p99_ms / p50_ms
     if ratio < 2.0:
         return "Very Stable"
@@ -99,10 +103,11 @@ def translate_consistency(max_ms: float, p50_ms: float) -> str:
         p50_ms: P50 latency in milliseconds
 
     Returns:
-        Consistency label: "Very Consistent", "Consistent", or "Variable"
+        Consistency label: "Very Consistent", "Consistent", or "Variable";
+        "Unavailable" when p50 is not positive
     """
     if p50_ms <= 0:
-        return "Very Consistent"
+        return "Unavailable"
     ratio = max_ms / p50_ms
     if ratio < 5.0:
         return "Very Consistent"
@@ -216,57 +221,22 @@ def translate_distribution_quality(cv: float, std_dev: float) -> str:
         return "Poor"
 
 
-def translate_distributed_safety(within_tolerance: bool) -> str:
-    """Translate within_tolerance to distributed-safety label.
+def translate_quota_result(total_accepted: int, limit: int) -> str:
+    """Compare accepted requests with the exact shared limit.
 
     Args:
-        within_tolerance: Whether the result is within tolerance
+        total_accepted: Requests accepted across all clients
+        limit: Shared limit that must be admitted exactly
 
     Returns:
-        Distributed safety label: "Distributed-Safe" or "Requires Coordination"
+        "Exact", "Over limit (+N)", or "Under limit (-N)"
     """
-    return "Distributed-Safe" if within_tolerance else "Requires Coordination"
-
-
-def translate_accuracy(total_accepted: int, expected: int, tolerance: int) -> str:
-    """Translate accuracy to label.
-
-    Args:
-        total_accepted: Total accepted requests
-        expected: Expected number of accepted requests
-        tolerance: Tolerance value
-
-    Returns:
-        Accuracy label
-    """
-    if total_accepted == expected:
-        return "100%"
-    elif abs(total_accepted - expected) <= tolerance:
-        return "Within Tolerance"
-    elif total_accepted > expected + tolerance:
-        ratio = total_accepted / expected if expected > 0 else 0
-        return f"{ratio:.0%} (Over Limit)"
-    else:
-        ratio = total_accepted / expected if expected > 0 else 0
-        return f"{ratio:.0%} (Under Limit)"
-
-
-def translate_coordination_needed(within_tolerance: bool, use_redis: bool = True) -> str:
-    """Translate to coordination needed label.
-
-    Args:
-        within_tolerance: Whether within tolerance
-        use_redis: Whether using Redis backend
-
-    Returns:
-        Coordination needed label
-    """
-    if within_tolerance:
-        return "Not Needed"
-    elif use_redis:
-        return "Required (Redis Lua)"
-    else:
-        return "Required (Not Available)"
+    difference = total_accepted - limit
+    if difference == 0:
+        return "Exact"
+    if difference > 0:
+        return f"Over limit (+{difference})"
+    return f"Under limit ({difference})"
 
 
 def format_bytes(bytes_val: int) -> str:
@@ -320,6 +290,16 @@ def format_latency_ms(value: float) -> str:
         return f"{value:.3f}ms"
     else:
         return f"{value:.2f}ms"
+
+
+def _worst_row(rows: list[dict[str, Any]], metric: str) -> dict[str, Any]:
+    """Return the row with the highest metric/p50 ratio; an invalid p50 ranks worst."""
+
+    def ratio(row: dict[str, Any]) -> float:
+        p50 = row.get("p50_ms", 0)
+        return row.get(metric, 0) / p50 if p50 > 0 else math.inf
+
+    return max(rows, key=ratio)
 
 
 class TableFormatter:
@@ -384,19 +364,14 @@ class TableFormatter:
 
     def _pad_cell(self, content: str, width: int, alignment: str) -> str:
         """Pad cell content to specified width with given alignment."""
-        padding_spaces = self.padding
-        total_padding = padding_spaces * 2
-        available_width = width + total_padding
-
         if alignment == "left":
-            return content.rjust(available_width)
+            body = content.ljust(width)
         elif alignment == "right":
-            return content.ljust(available_width)
-        else:  # center
-            spaces = available_width - len(content)
-            left_spaces = spaces // 2
-            right_spaces = spaces - left_spaces
-            return " " * left_spaces + content + " " * right_spaces
+            body = content.rjust(width)
+        else:
+            body = content.center(width)
+        margin = " " * self.padding
+        return f"{margin}{body}{margin}"
 
     def _build_separator(self, left: str, mid: str, right: str, fill: str = "─") -> str:
         """Build a separator line using box-drawing characters."""
@@ -522,12 +497,8 @@ class BenchmarkFormatter:
             return ""
 
         try:
-            if scenario == "latency":
+            if scenario in ("latency", "redis_latency"):
                 return self.format_latency_results(data)
-            elif scenario == "redis_latency":
-                return self.format_latency_results(
-                    data, header_line="REDIS LATENCY BENCHMARK RESULTS"
-                )
             elif scenario == "memory":
                 return self.format_memory_results(data)
             elif scenario == "fairness":
@@ -541,100 +512,86 @@ class BenchmarkFormatter:
             print(f"Error formatting {scenario} results: {e}", file=sys.stderr)
             return ""
 
-    def format_latency_results(
-        self, data: dict[str, Any], *, header_line: str = "LATENCY BENCHMARK RESULTS"
-    ) -> str:
-        """Format latency benchmark results.
+    def format_latency_results(self, data: dict[str, Any]) -> str:
+        """Format local or Redis latency benchmark results.
 
         Args:
-            data: Parsed JSON data from latency benchmark
-            header_line: Header label for the report
+            data: Parsed JSON data from a latency or redis_latency benchmark
 
         Returns:
             Formatted string for console output
         """
-        results = data.get("results", [])
+        is_redis = data.get("scenario") == "redis_latency"
+        if is_redis:
+            header_line = "REDIS LATENCY BENCHMARK RESULTS"
+            workload = "Workload: concurrent Redis calls, one shared key per algorithm"
+            section = "PERFORMANCE BY CONCURRENCY"
+            row_label = "Concurrency"
+        else:
+            header_line = "LATENCY BENCHMARK RESULTS"
+            workload = "Workload: sequential in-process calls, a distinct key per call"
+            section = "PERFORMANCE BY CALL COUNT"
+            row_label = "Calls"
 
-        # Build output
-        lines: list[str] = []
-
-        # Header
-        lines.append(self._header(f"{header_line:^78}"))
-        lines.append(self._header("=" * 78))
-        lines.append("")
+        lines: list[str] = [
+            self._header(f"{header_line:^78}"),
+            self._header("=" * 78),
+            workload,
+            "",
+        ]
 
         # Group results by algorithm
         algorithms: dict[str, list[dict[str, Any]]] = {}
-        for result in results:
-            algo = result.get("algorithm", "unknown")
-            if algo not in algorithms:
-                algorithms[algo] = []
-            algorithms[algo].append(result)
+        for result in data.get("results", []):
+            algorithms.setdefault(result.get("algorithm", "unknown"), []).append(result)
 
         # Calculate summary metrics per algorithm
         algo_summaries: list[dict[str, Any]] = []
         for algo, algo_results in algorithms.items():
-            # Get average p50 across all concurrency levels
-            p50_values = [r.get("p50_ms", 0) for r in algo_results]
-            avg_p50 = sum(p50_values) / len(p50_values) if p50_values else 0
-
-            # Get worst stability
-            stabilities = [
-                translate_stability(r.get("p99_ms", 0), r.get("p50_ms", 0)) for r in algo_results
-            ]
-            # Count how many are "Very Stable"
-            very_stable_count = stabilities.count("Very Stable")
-
-            # Get average throughput
+            avg_p50 = sum(r.get("p50_ms", 0) for r in algo_results) / len(algo_results)
             total_iterations = sum(r.get("iterations", 0) for r in algo_results)
             total_seconds = sum(r.get("total_seconds", 0) for r in algo_results)
-            avg_throughput = format_throughput(total_iterations, total_seconds)
-
-            # Get consistency (use max ratio)
-            max_ratios = [
-                r.get("max_ms", 0) / r.get("p50_ms", 1) if r.get("p50_ms", 0) > 0 else 0
-                for r in algo_results
-            ]
-            worst_consistency = translate_consistency(max(max_ratios) if max_ratios else 0, 0)
+            least_stable = _worst_row(algo_results, "p99_ms")
+            least_consistent = _worst_row(algo_results, "max_ms")
 
             algo_summaries.append(
                 {
                     "algorithm": algo,
                     "avg_p50": avg_p50,
-                    "speed": translate_speed(avg_p50),
-                    "stability": (
-                        "Very Stable"
-                        if very_stable_count == len(algo_results)
-                        else (
-                            "Stable"
-                            if very_stable_count >= len(algo_results) // 2
-                            else "Occasional Spikes"
-                        )
+                    "stability": translate_stability(
+                        least_stable.get("p99_ms", 0), least_stable.get("p50_ms", 0)
                     ),
-                    "consistency": worst_consistency,
-                    "throughput": avg_throughput,
+                    "consistency": translate_consistency(
+                        least_consistent.get("max_ms", 0), least_consistent.get("p50_ms", 0)
+                    ),
+                    "rps": total_iterations / total_seconds if total_seconds > 0 else 0.0,
+                    "throughput": format_throughput(total_iterations, total_seconds),
                     "results": sorted(algo_results, key=lambda x: x.get("concurrency", 0)),
                 }
             )
 
-        # Sort by speed (best first)
-        speed_order = {"Fastest": 0, "Fast": 1, "Moderate": 2, "Slow": 3}
-        algo_summaries.sort(key=lambda x: speed_order.get(x["speed"], 999))
-
-        all_very_stable = all(s["stability"] == "Very Stable" for s in algo_summaries)
+        # Rank by measured throughput; categorical labels can tie
+        algo_summaries.sort(key=lambda x: x["rps"], reverse=True)
 
         # DETAILED RESULTS table
         lines.append("DETAILED RESULTS")
         lines.append("")
         table = TableFormatter(
-            columns=["Algorithm", "Speed", "Stability", "Consistency", "Throughput"],
-            alignments=["left", "left", "left", "left", "left"],
+            columns=[
+                "Algorithm",
+                "Mean p50" if is_redis else "Speed",
+                "Stability",
+                "Consistency",
+                "Throughput",
+            ],
+            alignments=["left", "right" if is_redis else "left", "left", "left", "right"],
         )
         for summary in algo_summaries:
+            avg_p50 = summary["avg_p50"]
             table.add_row(
                 [
                     summary["algorithm"],
-                    summary["speed"],
+                    format_latency_ms(avg_p50) if is_redis else translate_speed(avg_p50),
                     summary["stability"],
                     summary["consistency"],
                     summary["throughput"],
@@ -645,21 +602,21 @@ class BenchmarkFormatter:
         lines.append("-" * 78)
         lines.append("")
 
-        # PERFORMANCE BY CONCURRENCY
-        lines.append("PERFORMANCE BY CONCURRENCY")
+        lines.append(section)
         lines.append("")
         for summary in algo_summaries:
-            algo = summary["algorithm"]
-            lines.append(f"{algo}")
+            lines.append(summary["algorithm"])
             for result in summary["results"]:
-                concurrency = result.get("concurrency", 0)
                 p50 = result.get("p50_ms", 0)
-                p95 = result.get("p95_ms", 0)
                 p99 = result.get("p99_ms", 0)
-                speed = translate_speed(p50)
+                metrics = "  ".join(
+                    f"{name}={format_latency_ms(result.get(f'{name}_ms', 0)):<8}"
+                    for name in ("p50", "p95", "p99", "max")
+                )
                 stability = translate_stability(p99, p50)
+                labels = stability if is_redis else f"{translate_speed(p50)}, {stability}"
                 lines.append(
-                    f"  Concurrency {concurrency:>4}:  p50={format_latency_ms(p50)}  p95={format_latency_ms(p95)}  p99={format_latency_ms(p99)}  [{speed}, {stability}]"
+                    f"  {row_label} {result.get('concurrency', 0):>4}:  {metrics}  [{labels}]"
                 )
             lines.append("")
 
@@ -670,30 +627,27 @@ class BenchmarkFormatter:
         lines.append("INSIGHTS")
         insights: list[str] = []
 
-        if all_very_stable:
+        spike_algos = [
+            s["algorithm"] for s in algo_summaries if s["stability"] == "Occasional Spikes"
+        ]
+        if spike_algos:
             insights.append(
-                self._success("✓ All algorithms maintain stability across all concurrency levels")
-            )
-
-        if algo_summaries:
-            best = algo_summaries[0]["algorithm"]
-            insights.append(
-                self._success(f"✓ {best} offers the best performance with minimal latency")
-            )
-
-        # Check for stability issues
-        has_spikes = any(s["stability"] == "Occasional Spikes" for s in algo_summaries)
-        if has_spikes:
-            # Find which algorithm has spikes
-            spike_algos = [
-                s["algorithm"] for s in algo_summaries if s["stability"] == "Occasional Spikes"
-            ]
-            if spike_algos:
-                insights.append(
-                    self._warning(
-                        f"⚠ {', '.join(spike_algos)} show occasional spikes at high concurrency"
-                    )
+                self._warning(
+                    f"⚠ p99 reached at least 3x p50 in some rows: {', '.join(spike_algos)}"
                 )
+            )
+        elif algo_summaries and all(s["stability"] != "Unavailable" for s in algo_summaries):
+            insights.append(self._success("✓ p99 stayed below 3x p50 in every row"))
+
+        top_rps = max((s["rps"] for s in algo_summaries), default=0.0)
+        if top_rps > 0:
+            leaders = [s for s in algo_summaries if s["rps"] == top_rps]
+            names = ", ".join(s["algorithm"] for s in leaders)
+            insights.append(
+                self._info(
+                    f"ℹ Highest throughput in this run: {names} ({leaders[0]['throughput']})"
+                )
+            )
 
         for insight in insights:
             lines.append(f"  {insight}")
@@ -984,7 +938,7 @@ class BenchmarkFormatter:
         return "\n".join(lines)
 
     def format_multi_instance_results(self, data: dict[str, Any]) -> str:
-        """Format multi-instance benchmark results.
+        """Format shared-quota benchmark results.
 
         Args:
             data: Parsed JSON data from multi-instance benchmark
@@ -994,136 +948,48 @@ class BenchmarkFormatter:
         """
         results = data.get("results", [])
         config = data.get("config", {})
-        instance_count = data.get("instance_count", 0)
-        tolerance = data.get("tolerance", 0)
         limit = config.get("limit", 0)
+        instance_count = data.get("instance_count", 0)
+        requests_per_instance = data.get("requests_per_instance", 0)
+        total_requests = instance_count * requests_per_instance
 
-        lines: list[str] = []
+        header_line = "SHARED-QUOTA BENCHMARK RESULTS"
+        lines: list[str] = [
+            self._header(f"{header_line:^78}"),
+            self._header("=" * 78),
+            f"Workload: {instance_count} Redis clients in one process, "
+            f"{requests_per_instance} calls each, one shared key",
+            f"Limit:    {limit} per {config.get('period', 'N/A')}s, must be admitted exactly",
+            "",
+        ]
 
-        # Header
-        header_line = "MULTI-INSTANCE BENCHMARK RESULTS"
-        lines.append(self._header(f"{header_line:^78}"))
-        lines.append(self._header("=" * 78))
-        lines.append("")
-
-        # Build summaries
-        algo_summaries: list[dict[str, Any]] = []
-        safe_algorithms: list[str] = []
-        unsafe_algorithms: list[str] = []
-
+        table = TableFormatter(
+            columns=["Algorithm", "Accepted", "Limit", "Result"],
+            alignments=["left", "right", "right", "left"],
+        )
+        mismatches: list[str] = []
         for result in results:
             algo = result.get("algorithm", "unknown")
             total_accepted = result.get("total_accepted", 0)
-            within_tolerance = result.get("within_tolerance", False)
-
-            safety = translate_distributed_safety(within_tolerance)
-            accuracy = translate_accuracy(total_accepted, limit, tolerance)
-            coordination = translate_coordination_needed(within_tolerance)
-
-            if within_tolerance:
-                recommendation = "✓ Recommended"
-                safe_algorithms.append(algo)
-            else:
-                recommendation = "⚠ Requires"
-                unsafe_algorithms.append(algo)
-
-            algo_summaries.append(
-                {
-                    "algorithm": algo,
-                    "safety": safety,
-                    "accuracy": accuracy,
-                    "coordination": coordination,
-                    "recommendation": recommendation,
-                    "total_accepted": total_accepted,
-                    "within_tolerance": within_tolerance,
-                }
-            )
-
-        # DISTRIBUTED BEHAVIOR table
-        lines.append("DISTRIBUTED BEHAVIOR")
-        lines.append("")
-        table = TableFormatter(
-            columns=[
-                "Algorithm",
-                "Distributed",
-                "Accuracy",
-                "Coordination",
-                "Recommendation",
-            ],
-            alignments=["left", "left", "left", "left", "left"],
-        )
-        for summary in algo_summaries:
-            dist = "Safe" if summary["within_tolerance"] else "Unsafe"
-            table.add_row(
-                [
-                    summary["algorithm"],
-                    dist,
-                    summary["accuracy"],
-                    summary["coordination"],
-                    summary["recommendation"],
-                ]
-            )
+            outcome = translate_quota_result(total_accepted, limit)
+            table.add_row([algo, f"{total_accepted}/{total_requests}", str(limit), outcome])
+            if total_accepted != limit:
+                mismatches.append(f"⚠ {algo} admitted {total_accepted}, expected exactly {limit}")
         lines.append(table.render())
-        lines.append("")
-        lines.append("-" * 78)
-        lines.append("")
-
-        # DETAILED RESULTS
-        lines.append("DETAILED RESULTS")
-        lines.append("")
-        lines.append(
-            f"Configuration: Limit={limit}, Period={config.get('period', 'N/A')}s, Instances={instance_count}, Tolerance=±{tolerance}"
-        )
-        lines.append("")
-        for summary in algo_summaries:
-            algo = summary["algorithm"]
-            total_accepted = summary["total_accepted"]
-            within_tol = summary["within_tolerance"]
-            lines.append(f"{algo}")
-            lines.append(f"  Total Accepted: {total_accepted} (expected: {limit})")
-            lines.append(f"  Within Tolerance: {'Yes' if within_tol else 'No'}")
-            if within_tol:
-                lines.append(f"  Status: Distributed-Safe {self._success('✓')}")
-            else:
-                lines.append(f"  Status: Requires Coordination {self._warning('⚠')}")
-                if total_accepted > limit:
-                    lines.append(
-                        f"  Issue: {total_accepted // limit}x the expected requests accepted"
-                    )
-            lines.append("")
-
-        lines.append("-" * 78)
         lines.append("")
 
         # INSIGHTS
         lines.append("INSIGHTS")
-        insights: list[str] = []
-
-        for algo in safe_algorithms:
-            insights.append(
-                self._success(f"✓ {algo} is safe for distributed deployments without coordination")
+        if mismatches:
+            lines.extend(f"  {self._warning(mismatch)}" for mismatch in mismatches)
+        elif results:
+            success = (
+                f"✓ Redis Lua coordination admitted exactly {limit} of {total_requests} "
+                "calls for every algorithm"
             )
-
-        for algo in unsafe_algorithms:
-            insights.append(
-                self._warning(
-                    f"⚠ {algo} requires distributed coordination (e.g., Redis Lua scripts)"
-                )
-            )
-
-        if safe_algorithms:
-            insights.append(
-                self._info(
-                    f"ℹ Use {', '.join(safe_algorithms)} for simple distributed rate limiting"
-                )
-            )
-        if unsafe_algorithms:
-            insights.append(
-                self._info(f"ℹ Use {', '.join(unsafe_algorithms)} with Redis backend for accuracy")
-            )
-
-        for insight in insights:
-            lines.append(f"  {insight}")
+            lines.append(f"  {self._success(success)}")
+        scope = "ℹ Scope: one process and one Redis server, not a cross-host test"
+        lines.append(f"  {self._info(scope)}")
 
         lines.append("")
         lines.append(self._header("=" * 78))

@@ -1,7 +1,7 @@
 # @title: Benchmark Proof
 # @description: Live run of the rate-limit-patterns benchmark suite:
-#   in-process latency, distributed Redis Lua latency, and multi-instance
-#   correctness verification. Regenerate with `make demo-gif` (requires
+#   in-process latency, Redis Lua latency, and an exact shared-quota check
+#   across two clients in one process. Regenerate with `make demo-gif` (requires
 #   vhs, docker, and an installed .venv).
 
 Output docs/assets/benchmark-proof.gif
@@ -27,33 +27,33 @@ Sleep 5s
 Show
 
 # --- 1/3: in-process latency ---
-Type "# [1/3] In-process latency — 3 algorithms, up to 5,000 concurrent calls"
+Type "# [1/3] In-process latency — 3 algorithms, up to 5,000 sequential calls each"
 Enter
 Sleep 800ms
 Type "python -m benchmarks.scenarios.latency"
 Enter
-Sleep 9s
+Sleep 7s
 
 Hide
 Type "clear"
 Enter
 Show
 
-# --- 2/3: distributed latency over Redis Lua ---
-Type "# [2/3] Distributed latency — atomic Redis Lua backend (EVALSHA)"
+# --- 2/3: Redis Lua latency ---
+Type "# [2/3] Redis latency — atomic Lua checks, up to 250 concurrent calls on one key"
 Enter
 Sleep 800ms
 Type "REDIS_URL=redis://localhost:6379/15 python -m benchmarks.scenarios.redis_latency"
 Enter
-Sleep 9s
+Sleep 7s
 
 Hide
 Type "clear"
 Enter
 Show
 
-# --- 3/3: multi-instance correctness ---
-Type "# [3/3] Correctness — 2 independent instances, shared global limit of 100"
+# --- 3/3: shared quota ---
+Type "# [3/3] Shared quota — 2 Redis clients in one process, one limit of 100"
 Enter
 Sleep 800ms
 Type "REDIS_URL=redis://localhost:6379/15 python -m benchmarks.scenarios.multi_instance"

@@ -30,7 +30,7 @@ Hardcoded throughput/latency tables are intentionally omitted here. Absolute num
 make benchmark-latency
 ```
 
-That writes a timestamped `benchmarks/results/latency_*.json` artifact and prints a formatted summary. The formatter reports per-algorithm speed, stability, consistency, and throughput classifications, plus p50, p95, and p99 latency by concurrency level. Actual measurements depend on the host; no throughput figures are asserted here.
+That writes a timestamped `benchmarks/results/latency_*.json` artifact and prints a formatted summary. The formatter reports per-algorithm speed, stability, and consistency labels with measured throughput, plus p50, p95, p99, and max latency by call count. Actual measurements depend on the host; no throughput figures are asserted here.
 
 Redis-backed scenarios (requires Redis):
 
@@ -38,7 +38,7 @@ Redis-backed scenarios (requires Redis):
 make benchmark-redis-docker
 ```
 
-The shared-quota / multi-instance scenario exercises **two Redis clients in one process** against a shared key. It validates Lua atomicity under concurrent callers; it does **not** measure cross-host distributed behavior.
+The shared-quota / multi-instance scenario exercises **two Redis clients in one process** against a shared key. It passes only when exactly the shared limit is admitted, which checks Lua atomicity under concurrent callers; it does **not** measure cross-host distributed behavior.
 
 See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for methodology and additional targets (`make benchmark`, `make benchmark-memory`, `make benchmark-fairness`).
 
