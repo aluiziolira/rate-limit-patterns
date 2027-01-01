@@ -97,11 +97,25 @@ def test_consistency_uses_the_worst_max_to_p50_ratio(peak, label):
     assert _cells(output, "token_bucket")[3] == label
 
 
-def test_invalid_p50_is_unavailable_instead_of_stable():
-    output = _latency_report([_row(), _row(p50=0)])
+@pytest.mark.parametrize("bad_p50", [0, -0.001, float("inf"), -float("inf"), float("nan")])
+def test_invalid_p50_is_unavailable_instead_of_stable(bad_p50):
+    output = _latency_report([_row(), _row(p50=bad_p50)])
 
     assert _cells(output, "token_bucket")[2:4] == ["Unavailable", "Unavailable"]
     assert "p99 stayed below" not in output
+    assert "p99 reached at least 3x" not in output
+
+
+@pytest.mark.parametrize("bad_tail", [-0.001, float("inf"), -float("inf"), float("nan")])
+def test_invalid_tail_metric_is_unavailable_regardless_of_row_order(bad_tail):
+    for rows in (
+        [_row(), _row(p99=bad_tail, peak=bad_tail)],
+        [_row(p99=bad_tail, peak=bad_tail), _row()],
+    ):
+        output = _latency_report(rows)
+        assert _cells(output, "token_bucket")[2:4] == ["Unavailable", "Unavailable"]
+        assert "p99 stayed below" not in output
+        assert "p99 reached at least 3x" not in output
 
 
 def test_redis_report_shows_measured_p50_without_speed_labels():

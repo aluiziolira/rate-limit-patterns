@@ -73,6 +73,13 @@ def translate_speed(p50_ms: float) -> str:
         return "Slow"
 
 
+def _latency_ratio(tail_ms: float, p50_ms: float) -> float | None:
+    """Return tail/p50 when p50 is finite and positive and tail is finite and non-negative."""
+    if not (math.isfinite(p50_ms) and p50_ms > 0 and math.isfinite(tail_ms) and tail_ms >= 0):
+        return None
+    return tail_ms / p50_ms
+
+
 def translate_stability(p99_ms: float, p50_ms: float) -> str:
     """Translate p99/p50 ratio to stability label.
 
@@ -82,11 +89,11 @@ def translate_stability(p99_ms: float, p50_ms: float) -> str:
 
     Returns:
         Stability label: "Very Stable", "Stable", or "Occasional Spikes";
-        "Unavailable" when p50 is not positive
+        "Unavailable" when p50 is not finite and positive or p99 is invalid
     """
-    if p50_ms <= 0:
+    ratio = _latency_ratio(p99_ms, p50_ms)
+    if ratio is None:
         return "Unavailable"
-    ratio = p99_ms / p50_ms
     if ratio < 2.0:
         return "Very Stable"
     elif ratio < 3.0:
@@ -104,11 +111,11 @@ def translate_consistency(max_ms: float, p50_ms: float) -> str:
 
     Returns:
         Consistency label: "Very Consistent", "Consistent", or "Variable";
-        "Unavailable" when p50 is not positive
+        "Unavailable" when p50 is not finite and positive or max is invalid
     """
-    if p50_ms <= 0:
+    ratio = _latency_ratio(max_ms, p50_ms)
+    if ratio is None:
         return "Unavailable"
-    ratio = max_ms / p50_ms
     if ratio < 5.0:
         return "Very Consistent"
     elif ratio < 10.0:
@@ -293,13 +300,13 @@ def format_latency_ms(value: float) -> str:
 
 
 def _worst_row(rows: list[dict[str, Any]], metric: str) -> dict[str, Any]:
-    """Return the row with the highest metric/p50 ratio; an invalid p50 ranks worst."""
+    """Return the row with the highest metric/p50 ratio; invalid metrics rank worst."""
 
-    def ratio(row: dict[str, Any]) -> float:
-        p50 = row.get("p50_ms", 0)
-        return row.get(metric, 0) / p50 if p50 > 0 else math.inf
+    def rank(row: dict[str, Any]) -> tuple[int, float]:
+        ratio = _latency_ratio(row.get(metric, 0), row.get("p50_ms", 0))
+        return (1, 0.0) if ratio is None else (0, ratio)
 
-    return max(rows, key=ratio)
+    return max(rows, key=rank)
 
 
 class TableFormatter:
